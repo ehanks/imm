@@ -1,0 +1,681 @@
+---
+title: "Fitting an integrated movement model to mallard data"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Fitting an integrated movement model to mallard data}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 7, fig.height = 5)
+## the mallard data this vignette uses live in the IMMcode working
+##  directory, not the package tree
+knitr::opts_knit$set(root.dir = "../../IMMcode")
+```
+
+This vignette picks up where
+[`vignette("imm-data-prep")`](imm-data-prep.html) leaves off: a combined
+telemetry/eBird object, `mallard.combined`, with
+
+- each bird-year's daily, imputed UTM track,
+- the eBird weekly abundance raster cropped and reprojected to the same UTM
+  coordinates, and
+- the raster cell each bird starts in on Jan 1.
+
+From there, this vignette
+
+1. fits a movement model to each bird-year (`imm.fit.move`),
+2. clusters bird-years into movement patterns (`imm.fit.pop`),
+3. projects each movement cluster's spatial distribution forward in time,
+   from every raster cell with eBird population at the start
+   (`imm.project.movement`),
+4. builds the quantities needed for a joint eBird/telemetry likelihood
+   (`imm.joint.inf.prep`), and
+5. fits that likelihood (`imm.joint.mle`),
+6. makes lat/lon versions of the projected movement and spline basis, for
+   mapping (`imm.project.latlon`), and
+7. plots the results, including predictions of where birds spend the
+   winter and of band recoveries.
+
+None of these steps needs a GPU or the `torch` package.
+
+```{r functions, message = FALSE}
+library(imm)
+library(raster)
+library(terra)
+```
+
+## 1. Data
+
+`mallard.combined` was saved at the end of `vignette("imm-data-prep")`.
+
+```{r data}
+load("mallard.combined.20261013.Rdata")
+names(mallard.combined)
+length(mallard.combined$ani.list)
+```
+
+## 2. Fitting a movement model to each bird-year: `imm.fit.move`
+
+`imm.fit.move` fits a movement model to each bird-year individually.
+Currently only `move.model = "nimm"` is implemented: it centers each bird's
+daily track by subtracting its Jan-1 (starting) location, giving a track of
+displacements from the start. This is added to each bird as `nimm.fit`.
+
+```{r fit-move}
+mallard.combined <- imm.fit.move(mallard.combined,move.model="nimm")
+str(mallard.combined$ani.list[[1]]$nimm.fit)
+```
+
+## 3. Clustering bird-years into movement patterns: `imm.fit.pop`
+
+`imm.fit.pop` fits a population model to the individual movement fits -
+for `"nimm"`, this clusters the centered (displacement) tracks by shape using
+`Mclust`, choosing the number of clusters `n.clust` by BIC (up to
+`max.clust`). The fit is added to `mallard.combined` as `nimm.pop.fit`, with
+each bird-year's cluster assignment (`clust.assign`), and, for every cluster,
+a mean and variance track (`mns`, `s2vals`).
+
+```{r fit-pop}
+mallard.combined <- imm.fit.pop(mallard.combined,move.model="nimm",max.clust=4)
+clust.out <- mallard.combined$nimm.pop.fit
+clust.assign <- clust.out$clust.assign
+n.clust <- clust.out$n.clust
+mns <- clust.out$mns
+s2vals <- clust.out$s2vals
+
+n.clust
+table(clust.assign)
+```
+
+Mean and variance of each cluster's displacement from the start, over the
+year:
+
+```{r plot-clusters}
+par(mfrow=c(1,2))
+matplot(sapply(mns,function(m) c(t(m))),main="Cluster Means",xlab="Julian Day (long then lat)",type="l",lwd=3)
+matplot(sapply(s2vals,function(m) c(t(m))),main="Cluster Variances",xlab="Julian Day (long then lat)",type="l",lwd=3)
+```
+
+## 4. Projecting movement clusters forward: `imm.project.movement`
+
+`imm.project.movement` projects the fitted movement model forward in time.
+For `move.model = "nimm"` it calls `imm.project.clust`, which:
+
+- builds 2-d B-spline bases over the study area (`n.basis.x`/`n.basis.y`
+  splines in each direction),
+- evaluates them at every raster cell with nonzero week-1 eBird population
+  (the possible starting locations), and
+- for every movement cluster and every time in `t.idx` (weekly Julian days
+  by default), projects where birds starting at each of those cells would be,
+  under that cluster's movement pattern.
+
+The projected distributions (`HD`, called "Q" in the paper) give a
+probability surface over all raster cells, for every starting cell, cluster
+and week. Fitting only needs them projected onto the spline basis (`PHD`,
+basis functions instead of starting cells), so that is all that is stored:
+`HD` itself (starting cells x clusters x cells x weeks) would be about 1.6
+GB here. Any part of `HD` can be recomputed when it is needed, with
+`nimm.HD`.
+
+```{r project, fig.show = "hide"}
+mallard.proj <- imm.project.movement(mallard.combined,move.model="nimm",n.basis.x=10,n.basis.y=15)
+dim(mallard.proj$PHD)
+```
+
+`plot_projected_move` makes an illustrative plot: for a chosen starting grid
+cell `k`, the projected spatial probability surface at a subset of weeks, for
+each movement cluster in `clust.idx` (it recomputes just that part of `HD`).
+Here, for bird-years starting in grid cell 280, under cluster 1's movement
+pattern:
+
+```{r plot-projected, fig.height = 8}
+weekly.crop.utm <- mallard.combined$weekly.crop.utm
+plot_projected_move(mallard.proj,R=weekly.crop.utm[[1]],t.idx.plot=seq(4,48,by=4),k=280,clust.idx=1)
+```
+
+## 5. Building the joint-likelihood quantities: `imm.joint.inf.prep`
+
+The model combines two data sources: the eBird weekly abundance raster, and
+each bird's telemetry-based cluster assignment. `imm.joint.inf.prep` builds
+the quantities a loglinear model needs from both:
+
+- the eBird part is a linear regression of the eBird surface (every
+  in-bounds cell, weeks 2-52) on the projected distributions, with the
+  cluster probabilities at the spline basis functions as coefficients (the
+  last cluster is the baseline, so its contribution is subtracted from the
+  response). Its residual sum of squares depends on the data only through
+  the Gram quantities `QtQ` ($Q'Q$), `Qts` ($Q's$) and `sts` ($s's$),
+  which are accumulated week by week; the design matrix $Q$ itself (one row
+  per cell and week) is never formed, and the likelihood costs the same no
+  matter how many cells and weeks there are.
+- `G`, the spline basis evaluated at every bird's Jan-1 starting cell -
+  used to tie each bird's telemetry-based cluster assignment to the spatial
+  model.
+
+A bird-year's starting cell can have zero eBird population at week 1 (so it
+is not one of the spline basis's evaluation points); such birds cannot
+contribute to the telemetry part of the likelihood and are dropped, with the
+kept bird-years' indices (into `clust.assign`) returned as `idx.telem.ok`.
+
+```{r prep}
+mallard.prep <- imm.joint.inf.prep(mallard.combined,mallard.proj,move.model="nimm")
+str(mallard.prep)
+```
+
+## 6. Fitting the joint model: `imm.joint.mle`
+
+`imm.joint.mle` maximizes the joint eBird/telemetry likelihood. It returns
+point estimates for the observation variance `tau2.hat` and the cluster
+probabilities `beta.hat` (one row per spline basis function, one column per
+cluster, the last column being the baseline cluster). Each row of
+`beta.hat` is a softmax of unconstrained logits, and `tau2` is profiled out
+(for given cluster probabilities, its MLE is the residual sum of squares
+over the number of eBird values).
+
+The fit is in plain R, with analytic gradients. It runs a fixed number of
+Adam steps and then polishes the result with L-BFGS-B. Adam goes first
+because many cluster probabilities end up at or near 0 or 1, where their
+logits head off to infinity; a quasi-Newton method started cold stalls
+there, while Adam keeps moving. Because the likelihood only involves the
+Gram quantities, each step is cheap, and the whole fit takes seconds on a
+laptop.
+
+With `se.fit = TRUE`, it also approximates standard errors for `tau2.hat`
+and `beta.hat`, using the standard asymptotic MLE result: the inverse of the
+Hessian of the negative log-likelihood at the fitted value (the observed
+information) approximates $\mathrm{Var}(\hat\theta)$, and the delta method
+propagates that to $\mathrm{Var}(g(\hat\theta))$ for a (possibly nonlinear)
+function $g$ of the parameters, via $g$'s Jacobian:
+$\mathrm{Var}(g(\hat\theta)) \approx J \,\mathrm{Var}(\hat\theta)\, J'$. The
+Hessian is computed by central differences of the analytic gradient. If a
+spline basis function happens to have no support in the data (no eBird mass
+and no telemetry nearby), it is unidentified and the Hessian is singular; in
+that case `imm.joint.mle` falls back to the Moore-Penrose pseudoinverse, so
+unidentified parameters get a standard error near 0 rather than causing an
+error.
+
+```{r fit, message = FALSE}
+mallard.fit <- imm.joint.mle(mallard.prep,clust.assign,se.fit=TRUE,print.every=0,move.model="nimm")
+c(adam.steps=mallard.fit$n.steps.run,polish.improved=mallard.fit$polish$improved)
+```
+
+The loss (negative log-likelihood) over the Adam steps, and a
+zoomed-in view of the second half (otherwise the early, large drop in loss
+swamps later, smaller changes):
+
+```{r plot-loss}
+par(mfrow=c(1,2))
+plot(mallard.fit$lost_history,type="l",xlab="Step",ylab="Negative log-likelihood (loss)",main="Loss trace")
+idx.tail <- round(mallard.fit$n.steps.run/2):mallard.fit$n.steps.run
+plot(idx.tail,mallard.fit$lost_history[idx.tail],type="l",xlab="Step",ylab="Loss",main="Loss trace (second half)")
+```
+
+The fitted observation variance, with its approximate standard error:
+
+```{r tau2}
+mallard.fit$tau2.hat
+mallard.fit$se.tau2
+```
+
+`beta.hat` gives the estimated probability of each movement cluster, as a
+function of starting location (via the spline basis); mapping it back onto
+the raster grid (`mallard.proj$Psi %*% beta.hat`) shows, for every starting
+cell, the probability of each cluster:
+
+```{r plot-beta, fig.height = 8}
+beta.rast.hat <- mallard.proj$Psi %*% mallard.fit$beta.hat
+
+par(mfrow=c(2,2))
+R <- weekly.crop.utm[[1]]
+for(i in 1:n.clust){
+    values(R) <- NA
+    values(R)[mallard.proj$idx.nonzero] <- beta.rast.hat[,i]
+    plot(R,main=paste("Cluster",i))
+}
+```
+
+## 7. Lat/lon versions of the model: `imm.project.latlon`
+
+The model is fit in UTM coordinates, but for maps (and for comparing with
+data recorded in lat/lon, like band recoveries) it is easier to work on the
+lat/lon eBird raster (`weekly.crop.ll`). `imm.project.latlon` makes lat/lon
+versions of the projected movement distributions and the spline basis:
+
+- each lat/lon raster cell center is projected to UTM,
+- the starting cells are the lat/lon cells with nonzero week-1 eBird
+  population (`idx.nonzero`),
+- `Psi` is the same UTM spline basis (from `mallard.proj`), evaluated at the
+  UTM-projected lat/lon starting cells, so `Psi %*% beta.hat` gives the
+  cluster probabilities for every lat/lon starting cell, and
+- `HD` is made the same way as in `imm.project.movement`, from the same
+  movement clusters, but on the lat/lon grid.
+
+The full lat/lon `HD` (starting cells x clusters x cells x weeks) would be
+about 2.2 GB, and the plots below only need it averaged over the movement
+clusters, weighted by each starting cell's fitted cluster probabilities.
+Since the model has been fit, we pass `beta.hat` and get that average,
+`HD.mix`, directly; `imm.project.latlon` builds it one cluster and week at
+a time, so the full `HD` is never held in memory. (`nimm.HD` recomputes any
+single-cluster piece, as in the next section.)
+
+```{r project-latlon, message = FALSE}
+library(sf)
+mallard.ll <- imm.project.latlon(mallard.combined,mallard.proj,beta.hat=mallard.fit$beta.hat)
+dim(mallard.ll$HD.mix)
+dim(mallard.ll$Psi)
+```
+
+We pull out the pieces used in the plots below. The telemetry is converted
+back to lat/lon for mapping, and the centered tracks come from `imm.fit.move`.
+
+```{r plot-objects}
+weekly.rast.latlon <- mallard.combined$weekly.crop.ll
+R.latlon <- mallard.ll$R
+Psi.rast.ll.utm <- mallard.ll$Psi
+idx.nonzero.latlon <- mallard.ll$idx.nonzero
+pop.week1.latlon <- mallard.ll$pop.week1
+xy.rast.latlon <- mallard.ll$xy.rast
+t.idx <- mallard.ll$t.idx
+beta.hat <- mallard.fit$beta.hat
+
+## daily telemetry in lat/lon (row = bird-year, column = Julian day)
+ani.list <- mallard.combined$ani.list
+X.utm <- do.call(rbind,lapply(ani.list,function(b) b$x.imp))
+Y.utm <- do.call(rbind,lapply(ani.list,function(b) b$y.imp))
+ll.telem <- st_coordinates(st_transform(st_as_sf(data.frame(x=as.numeric(X.utm),y=as.numeric(Y.utm)),
+                                                 coords=c("x","y"),crs=ani.list[[1]]$crs.utm),crs(R.latlon)))
+X.telem <- matrix(ll.telem[,1],nrow(X.utm))
+Y.telem <- matrix(ll.telem[,2],nrow(Y.utm))
+## daily centered easting/northing (UTM)
+X.centered <- t(sapply(ani.list,function(b) b$nimm.fit[,1]))
+Y.centered <- t(sapply(ani.list,function(b) b$nimm.fit[,2]))
+## cluster means (columns = clusters, rows = days 2-365)
+mns.x <- sapply(mns,function(m) m[1,])
+mns.y <- sapply(mns,function(m) m[2,])
+```
+
+### State and country boundaries
+
+US state boundaries come from the `maps` package, and US/Canada boundaries
+from `rnaturalearth`. We also find which lat/lon raster cells are in each of
+seven states, for splitting the population by where birds start the year.
+
+```{r boundaries, message = FALSE, warning = FALSE}
+library(maps)
+library(rnaturalearth)
+
+US <- st_transform(st_as_sf(maps::map("state",plot=FALSE,fill=TRUE)),crs(R.latlon))
+countries <- ne_countries(scale="medium",returnclass="sf")
+WORLD <- st_transform(countries[countries$iso_a3 %in% c("USA","CAN"),],crs(R.latlon))
+states.poly.latlon <- vect(US)
+world.poly.latlon <- vect(WORLD)
+
+state.raster <- terra::rasterize(states.poly.latlon,rast(R.latlon),field="ID")
+names(state.raster) <- "state"
+cells.by.state <- terra::extract(state.raster,states.poly.latlon,cells=TRUE)
+state.names <- c("Arkansas","Kansas","Kentucky","Missouri","Nebraska","Tennessee","Texas")
+state.cells <- lapply(tolower(state.names),function(s) cells.by.state$cell[cells.by.state$state==s])
+names(state.cells) <- state.names
+sapply(state.cells,length)
+```
+
+## 8. Some Plots of the Fitted Model
+
+### Telemetry and movement clusters
+
+(a) The telemetry tracks, colored by movement cluster; (b) each cluster's
+mean displacement from the start; (c, d) each bird's centered easting and
+northing over the year (dashed, colored by cluster), with the cluster means
+(solid).
+
+```{r fig-telem-clust, fig.width = 9, fig.height = 8}
+par(mfrow=c(2,2))
+R.ll <- weekly.rast.latlon[[1]]
+values(R.ll) <- 0
+plot(R.ll,col="white",legend=FALSE,main="(a) Mallard Telemetry Data",xlab="Lon.",ylab="Lat.")
+plot(states.poly.latlon,add=TRUE)
+plot(world.poly.latlon,add=TRUE)
+for(i in 1:nrow(X.telem)){
+    points(X.telem[i,],Y.telem[i,],type="l",col=clust.assign[i],lty=i)
+}
+##
+plot(as.numeric(mns.x),as.numeric(mns.y),type="n",main="(b) Cluster Means",xlab="Easting (m)",ylab="Northing (m)")
+for(i in 1:n.clust){
+    points(mns.x[,i],mns.y[,i],col=i,type="l",lwd=4,lty=i)
+}
+##
+matplot(t(X.centered),type="l",lty=2,col=clust.assign,main="(c) Centered Easting Over Time",xlab="Julian Day",ylab="Easting (m)")
+matplot(rbind(0,mns.x),type="l",lwd=5,col=1:n.clust,lty=1,add=TRUE)
+##
+matplot(t(Y.centered),type="l",lty=2,col=clust.assign,main="(d) Centered Northing Over Time",xlab="Julian Day",ylab="Northing (m)")
+matplot(rbind(0,mns.y),type="l",lwd=5,col=1:n.clust,lty=1,add=TRUE)
+```
+
+### eBird data
+
+The eBird relative abundance every 4th week:
+
+```{r fig-ebird, fig.width = 9, fig.height = 7}
+par(mfrow=c(3,4))
+for(i in seq(4,48,by=4)){
+    plot(weekly.rast.latlon[[i]],main=paste("Julian Day ",i*7,sep=""),xlab="Lon.",ylab="Lat.")
+    plot(states.poly.latlon,add=TRUE)
+    plot(world.poly.latlon,add=TRUE)
+}
+```
+
+### Projected movement from one starting cell
+
+The projected distribution (`HD` on the lat/lon grid, recomputed for this
+one starting cell with `nimm.HD`) of birds starting in one lat/lon cell in
+southern Illinois (blue dot), under each movement cluster (rows):
+
+```{r fig-dynamics, fig.width = 10, fig.height = 7}
+k.plot <- match(cellFromXY(R.latlon,cbind(-89.015,38.647)),idx.nonzero.latlon)
+
+plot.traj <- function(k,a){
+    V <- nimm.HD(mallard.ll,k=k,clust=a)[1,1,,]       ## cells x weeks
+    for(t in seq(8,48,by=8)){
+        raster::values(R.latlon) <- V[,t]
+        image(R.latlon,xlab="",ylab="",main=paste("Clust=",a,", Julian Day ",t.idx[t],sep=""))
+        plot(states.poly.latlon,add=TRUE,lwd=.5)
+        plot(world.poly.latlon,add=TRUE,lwd=.5)
+        points(xy.rast.latlon[idx.nonzero.latlon[k],1],xy.rast.latlon[idx.nonzero.latlon[k],2],col="blue",pch=20,cex=3)
+    }
+}
+
+par(mfrow=c(n.clust,6),mar=c(2,2,2,1))
+for(a in 1:n.clust){
+    plot.traj(k.plot,a)
+}
+```
+
+### Spatial distribution of migration strategies
+
+Each movement cluster's mean displacement (top), and the estimated
+probability of that cluster for birds starting in each lat/lon cell,
+`Psi.rast.ll.utm %*% beta.hat` (bottom):
+
+```{r fig-betas, fig.width = 10, fig.height = 6}
+beta.at.xy.init <- Psi.rast.ll.utm%*%beta.hat
+rb.colors <- rev(heat.colors(50))
+breaks <- round(seq(0,1.0,length.out=51),2)
+
+par(mfrow=c(2,n.clust),mar=c(4,4,3,1))
+for(i in 1:n.clust){
+    plot(as.numeric(mns.x),as.numeric(mns.y),type="n",main=paste("Movement Cluster ",i),xlab="Easting",ylab="Northing")
+    points(mns.x[,i],mns.y[,i],col=i,type="l",lwd=4,lty=1)
+}
+for(i in 1:n.clust){
+    raster::values(R.latlon) <- NA
+    raster::values(R.latlon)[idx.nonzero.latlon] <- beta.at.xy.init[,i]
+    plot(R.latlon,main=bquote(.(paste0("(",letters[i],") MLE of "))~beta[.(i)]),xlab="Lon.",ylab=ifelse(i==1,"Lat.",""),
+         col=rb.colors,breaks=breaks,axis.args=list(cex.axis=1.5),legend.width=2)
+    plot(states.poly.latlon,add=TRUE)
+    plot(world.poly.latlon,add=TRUE)
+}
+```
+
+### Where birds from each starting cell go
+
+The lat/lon `HD` averaged over the movement clusters, weighted by the
+estimated cluster probabilities (`mallard.ll$HD.mix`, from
+`imm.project.latlon` above), is `BasisDistns[k, r, t]`: the proportion of
+the population that started in lat/lon cell `idx.nonzero.latlon[k]` and is
+in cell `r` at time `t`. Dividing by the week-1 population of the starting
+cell gives `Qll[k, r, t]`, the probability of being in cell `r` at time
+`t`, given starting in cell `k`.
+
+```{r basis-distns}
+BasisDistns <- mallard.ll$HD.mix
+dim(BasisDistns)
+Qll <- BasisDistns/pop.week1.latlon[idx.nonzero.latlon]
+
+## every 4th week (roughly monthly)
+t.monthly <- seq(4,48,by=4)
+monthly.basis.distns <- BasisDistns[,,t.monthly]
+Ryear <- stack(replicate(12,R.latlon))
+```
+
+The distribution over the year of birds starting in the southern Illinois
+cell above:
+
+```{r fig-basis-distns, fig.width = 9, fig.height = 7}
+raster::values(Ryear) <- monthly.basis.distns[k.plot,,]
+plot(Ryear,main=paste("Day",t.idx[t.monthly]))
+```
+
+### Splitting the population by starting state
+
+`all.tot[s, r, m]` is the proportion of the population that started in
+state `s` and is in cell `r` in month `m`. The following plots the total over the seven states:
+
+```{r state-totals, fig.width = 9, fig.height = 7}
+all.tot <- array(0,c(length(state.cells),dim(monthly.basis.distns)[2:3]))
+for(s in 1:length(state.cells)){
+    all.tot[s,,] <- apply(monthly.basis.distns[match(state.cells[[s]],idx.nonzero.latlon),,,drop=FALSE],c(2,3),sum,na.rm=TRUE)
+}
+sums <- apply(all.tot,c(2,3),sum)
+values(Ryear) <- sums
+plot(Ryear,main=paste("Day",t.idx[t.monthly]))
+```
+
+We then split each month's eBird abundance among the seven states, in
+proportion to `all.tot`:
+
+```{r split-tot}
+split.tot <- all.tot
+for(m in 1:12){
+    ebird.val <- values(weekly.rast.latlon[[m*4]])
+    probs <- t(t(all.tot[,,m])/colSums(all.tot[,,m],na.rm=TRUE))
+    split.tot[,,m] <- t(t(probs)*ebird.val)
+}
+```
+
+The following plots the eBird abundance (top row) and the part of it from birds that started the
+year in each state, every 8 weeks. 
+
+```{r fig-states, fig.width = 8.5, fig.height = 11, message = FALSE}
+library(dplyr)
+library(purrr)
+library(ggplot2)
+
+days <- (1:6)*2*28
+ebird.df <- map2_dfr(seq_along(days),days,function(j,day){
+    as.data.frame(weekly.rast.latlon[[j*8]],xy=TRUE,na.rm=FALSE) |>
+        rename(value=3) |>
+        mutate(State="eBird",Day=factor(day,levels=days))
+})
+state.df <- map_dfr(1:length(state.names),function(s){
+    map2_dfr(seq_along(days),days,function(j,day){
+        values(R.latlon) <- split.tot[s,,j*2]
+        as.data.frame(R.latlon,xy=TRUE,na.rm=FALSE) |>
+            rename(value=3) |>
+            mutate(State=state.names[s],Day=factor(day,levels=days))
+    })
+})
+plot.df <- bind_rows(ebird.df,state.df)
+plot.df$State <- factor(plot.df$State,levels=c("eBird",state.names))
+plot.df$value[plot.df$value==0] <- NA
+
+states.sf <- st_as_sf(terra::crop(states.poly.latlon,terra::ext(as.vector(extent(R.latlon)))))
+
+maxprob <- quantile(plot.df$value,.99,na.rm=TRUE)
+plot.df$trimmed.value <- pmin(plot.df$value,maxprob)
+ggplot() +
+    geom_tile(data=plot.df,aes(x=x,y=y,fill=trimmed.value)) +
+    geom_sf(data=states.sf,fill=NA,color=gray(.35),linewidth=.15) +
+    scale_fill_viridis_c(limits=c(0,maxprob),option="inferno",name="Rel.Abund.") +
+    coord_sf(expand=FALSE) +
+    facet_grid(State~Day,switch="y") +
+    labs(x="Julian Day",y=NULL) +
+    theme_bw(base_size=12) +
+    theme(panel.spacing=unit(0.5,"mm"),
+          strip.background=element_blank(),
+          strip.text=element_text(face="bold"),
+          axis.title=element_blank(),
+          axis.text=element_blank(),
+          axis.ticks=element_blank(),
+          panel.grid=element_blank(),
+          legend.position="right")
+```
+
+We could instead make one plot for each state over the whole year:
+
+```{r fig-each-state, fig.width = 8, fig.height = 9}
+for(s in 1:length(state.names)){
+    par(mfrow=c(4,3),mar=c(2,2,2,1))
+    for(i in 1:12){
+        values(R.latlon) <- split.tot[s,,i]
+        image(R.latlon,xlab="",ylab="",main=paste(state.names[s],"Day",t.idx[t.monthly[i]]),asp=1)
+        plot(states.poly.latlon,add=TRUE,lwd=.5)
+        plot(world.poly.latlon,add=TRUE,lwd=.5)
+    }
+}
+```
+
+Or we could plot all states together, one month at a time:
+
+```{r fig-each-month, fig.width = 10, fig.height = 5}
+RR <- Ryear[[1:8]]
+names(RR) <- c("eBird",state.names)
+for(month in 1:12){
+    values(RR)[,1] <- values(weekly.rast.latlon)[,month*4]
+    for(s in 1:length(state.names)){
+        values(RR)[,1+s] <- split.tot[s,,month]
+    }
+    par(mfrow=c(2,4))
+    for(i in 1:8){
+        plot(RR[[i]],main=paste(names(RR)[i],"Day",month*28))
+        plot(states.poly.latlon,add=TRUE)
+    }
+}
+```
+
+### Bayes rule probabilities of past locations
+
+By Bayes rule, the probability that a bird found in cell $k$ at time $t$
+was in cell $j$ on day 1 (January 1) is
+$$p(x_0 = j \mid x_t = k) \propto p(x_t = k \mid x_0 = j)\, p(x_0 = j)
+= Q_{ll}[j, k, t]\; p_1(j),$$
+where $p_1$ is the week-1 eBird population. As an example, the winter location of a bird
+found in northeastern Montana (blue X), at different times of year:
+
+```{r fig-winter, fig.width = 9, fig.height = 6}
+pt <- c(-105,48)
+
+plot.origin <- function(xy,week,Q=Qll,R=R.latlon,idx=idx.nonzero.latlon,pop.week1=pop.week1.latlon,...){
+    cc <- cellFromXY(R,rbind(xy))
+    bd <- Q[,cc,week]*pop.week1[idx]
+    bd[is.na(bd)] <- 0
+    values(R) <- NA
+    values(R)[idx] <- bd/sum(bd)
+    plot(R,...)
+    points(xy[1],xy[2],pch=4,cex=2,lwd=2,col="blue")
+    plot(states.poly.latlon,add=TRUE,col=NA,border=gray(.7))
+}
+
+colramp <- rev(terrain.colors(40))
+par(mfrow=c(2,3))
+plot.origin(pt,week=4,main="(a) Winter Loc. if found on day 30",col=colramp)
+plot.origin(pt,week=8,main="(b) Winter Loc. if found on day 60",col=colramp)
+plot.origin(pt,week=13,main="(c) Winter Loc. if found on day 90",col=colramp)
+plot.origin(pt,week=17,main="(d) Winter Loc. if found on day 120",col=colramp)
+plot.origin(pt,week=21,main="(e) Winter Loc. if found on day 150",col=colramp)
+plot.origin(pt,week=26,main="(f) Winter Loc. if found on day 180",col=colramp)
+```
+
+## 9. Predicting band recoveries
+
+As an out-of-sample check, we use mallard band recoveries: birds banded at
+one place and time and recovered later in the same year. For each, we find
+the expected distance (km) between the recovery location and a location
+drawn from
+
+- the IMM, given the banding location and time (`ed.forward.imm`), or
+- the eBird distribution for the week of recovery (`ed.forward.eBird`).
+
+Times are indices into `HD`'s time dimension (weeks), and locations are
+lat/lon raster cells. The eBird weekly distributions are renormalized to
+sum to 1.
+
+```{r band-recov, message = FALSE}
+load("band.recov.Rdata")
+idx.oneyear <- which(band.recov$b_julday<band.recov$e_julday)
+length(idx.oneyear)
+
+week.b <- pmin(pmax(round(band.recov$b_julday/7),1),51)
+week.e <- pmin(pmax(round(band.recov$e_julday/7),1),51)
+cells.b <- cellFromXY(R.latlon,band.recov[,c("b_long","b_lat")])
+cells.e <- cellFromXY(R.latlon,band.recov[,c("e_long","e_lat")])
+
+library(fields)
+Dmat <- rdist.earth(xy.rast.latlon,xy.rast.latlon,miles=FALSE)
+weekly.probs <- values(weekly.rast.latlon)
+weekly.probs[is.na(weekly.probs)] <- 0
+weekly.probs <- t(t(weekly.probs)/colSums(weekly.probs))
+
+p0 <- pop.week1.latlon[idx.nonzero.latlon]
+ed.forward.imm <- rep(NA,nrow(band.recov))
+ed.forward.eBird <- rep(NA,nrow(band.recov))
+for(i in idx.oneyear){
+    if(!is.na(cells.b[i]) && !is.na(cells.e[i])){
+        dists <- Dmat[cells.e[i],]
+        pr <- Qll[,,week.e[i]]%*%dists
+        pb <- Qll[,cells.b[i],week.b[i]]
+        ed.forward.imm[i] <- sum(pr*pb*p0)/sum(pb*p0)
+        ed.forward.eBird[i] <- sum(weekly.probs[,week.e[i]]*dists)
+    }
+}
+idx.band <- which(!is.na(ed.forward.imm))
+length(idx.band)
+
+## median expected error (km), IMM and eBird only
+median(ed.forward.imm[idx.band])
+median(ed.forward.eBird[idx.band])
+```
+
+(a) The band recoveries (banding locations in blue, recoveries in red);
+(b) the IMM's predicted recovery distribution for one band; (c) the
+distribution of expected errors for the IMM and for eBird alone.
+
+```{r fig-band, fig.width = 10, fig.height = 4.5}
+i <- idx.band[9]
+pr <- Qll[,,week.e[i]]
+pb <- Qll[,cells.b[i],week.b[i]]
+pred.recov <- colSums(pr*pb*p0)/sum(pb*p0)
+
+par(mfrow=c(1,3))
+plot(R.ll,col="white",legend=FALSE,main="(a) Band Recovery Data",xlab="Longitude",ylab="Latitude")
+arrows(x0=band.recov$b_long[idx.band],y0=band.recov$b_lat[idx.band],x1=band.recov$e_long[idx.band],y1=band.recov$e_lat[idx.band],length=0.1,lwd=0.1,col=grey(.5))
+points(band.recov$b_long[idx.band],band.recov$b_lat[idx.band],col="blue",pch=20,cex=0.5)
+points(band.recov$e_long[idx.band],band.recov$e_lat[idx.band],col="red",pch=20,cex=0.5)
+plot(states.poly.latlon,add=TRUE)
+##
+values(R.latlon) <- pred.recov
+xy.b <- xyFromCell(R.latlon,cells.b[i])
+xy.e <- xyFromCell(R.latlon,cells.e[i])
+plot(R.latlon,main="(b) Example Prediction",xlab="Longitude",ylab="Latitude")
+arrows(x0=xy.b[1],y0=xy.b[2],x1=xy.e[1],y1=xy.e[2],length=0.1,lwd=3,col="purple")
+points(xy.b[1],xy.b[2],col="blue",pch=20,cex=2.5)
+points(xy.e[1],xy.e[2],col="red",pch=20,cex=2.5)
+plot(states.poly.latlon,add=TRUE)
+##
+density_imm <- density(ed.forward.imm[idx.band])
+density_eBird <- density(ed.forward.eBird[idx.band])
+plot(density_imm,xlab="Mean Absolute Predictive Error (km)",ylab="Density",col="blue",lwd=2,
+     xlim=range(density_imm$x,density_eBird$x),ylim=range(density_imm$y,density_eBird$y),
+     main="(c) Comparison of Predictive Error")
+lines(density_eBird,col="red",lwd=2)
+legend("topright",legend=c("IMM","eBird only"),col=c("blue","red"),lwd=2,bty="n")
+```
+
+The difference in expected error (IMM minus eBird) for each band recovery:
+
+```{r fig-band-diff}
+plot(density(ed.forward.imm[idx.band]-ed.forward.eBird[idx.band]),xlab="Diff. in Mean Absolute Predictive Error (km)",
+     ylab="Density",col="blue",lwd=2,main="(IMM mean error) - (eBird mean error)")
+abline(v=0,col="red")
+```

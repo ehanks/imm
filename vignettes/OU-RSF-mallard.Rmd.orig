@@ -1,0 +1,1079 @@
+---
+title: "An OU population model with resource selection (OU-RSF) for mallards"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{An OU population model with resource selection (OU-RSF) for mallards}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 8, fig.height = 4)
+## the mallard data this vignette uses live in the sibling IMMcode working
+##  directory, not the package tree
+knitr::opts_knit$set(root.dir = "../../IMMcode")
+```
+
+This vignette explains and demonstrates the `move.model = "OU-RSF"` option of
+`imm.fit.move`/`imm.fit.pop`/`imm.project.movement`/`imm.joint.inf.prep`/
+`imm.joint.mle`. OU-RSF is the full-annual-cycle time-varying
+Ornstein-Uhlenbeck (OU) model of Shull et al. (In Review; see
+`vignette("OU-fullyear")`) with one change: the spatial distribution that
+the OU model implies for each subpopulation is treated as where those birds
+*could* be (their **availability**), and is reweighted by a **resource
+selection function** (RSF) of landcover to give where they *are*. The
+selection coefficients vary smoothly through the year and are estimated
+jointly with the subpopulation weights from eBird relative abundance and
+telemetry.
+
+It is fit here to mallard telemetry and eBird data (the combined object
+built in `vignette("imm-data-prep")`) and fractional landcover
+(`mallard.lc.utm.tif`). The vignette runs the full pipeline live.
+
+Sections 1 and 2 state the model and the fitting algorithm. Sections 3-8
+run it.
+
+```{r libs, message = FALSE}
+library(imm)
+library(raster); library(sf); library(mclust); library(maps)
+set.seed(1)
+```
+
+## 1. The OU-RSF model
+
+Notation: bird-years $i=1,\dots,N$; time $t$ in days from Jan 1; eBird weeks
+$t_1,\dots,t_W$ ($W=52$, $t_w=4,11,\dots,361$); grid cells $c$ with centers
+$\mathbf x_c$; $D$ the set of valid grid cells (inside the study boundary,
+with landcover); $\phi(\mathbf x;\boldsymbol\mu,\mathbf V)$ the bivariate
+Gaussian density.
+
+### 1.1 Individual movement (telemetry)
+
+Each bird-year's location $\mathbf x_t$ follows a time-varying OU process
+with three attractive points -- winter $\mathbf m_1$, summer $\mathbf m_2$,
+second winter $\mathbf m_3$ -- that switch at the spring and fall migration
+start times $b_1<b_2$:
+$$
+d\mathbf x_t=-\theta\,(\mathbf x_t-\mathbf m_{k(t)})\,dt+\sigma\,d\mathbf W_t,\qquad
+k(t)=\begin{cases}1,&t<b_1\\2,&b_1\le t<b_2\\3,&t\ge b_2\end{cases}
+$$
+This has the exact transition density
+$$
+\mathbf x_{t+\Delta}\mid\mathbf x_t\sim
+\mathcal N\!\Big(e^{-\theta\Delta}\mathbf x_t+\sum_{k=1}^{3}\gamma_{t\Delta k}\,\mathbf m_k,\;\;
+\frac{\sigma^2}{2\theta}\big(1-e^{-2\theta\Delta}\big)\mathbf I\Big),
+\qquad
+\gamma_{t\Delta k}=\int_t^{t+\Delta}\theta\,e^{-\theta(t+\Delta-u)}\,\mathbb 1\{k(u)=k\}\,du ,
+$$
+so $\gamma_{t\Delta1}+\gamma_{t\Delta2}+\gamma_{t\Delta3}=1-e^{-\theta\Delta}$:
+the mean is a weighted average of where the bird was and its three
+attractive points, with each attractive point weighted by the
+(exponentially discounted) time the interval $(t,t+\Delta)$ spends
+attracted to it. The telemetry likelihood of bird-year $i$, with daily
+locations $\mathbf x_{i,1},\dots,\mathbf x_{i,n}$ and parameters
+$\boldsymbol\psi_i=(\theta_i,\sigma_i,\mathbf m_{i1},\mathbf m_{i2},\mathbf m_{i3},b_{i1},b_{i2})$,
+is the product of these transition densities, conditioning on the first
+location.
+
+### 1.2 Subpopulations
+
+The population is a finite mixture of subpopulations. A subpopulation is a
+combination of four discrete labels:
+
+| label | meaning | values |
+|---|---|---|
+| $k_w$ | winter component | $1,\dots,G_w$ |
+| $k_s$ | summer component | $1,\dots,G_s$ |
+| $b_1$ | start of spring migration | a grid of $n_1=10$ days |
+| $b_2$ | start of fall migration | a grid of $n_2=10$ days |
+
+Write $r=(k_s,b_1,b_2)$ for the last three, $r=1,\dots,n$ with
+$n=G_sn_1n_2$. The mixing weights are
+$$
+\Pr(k_w)=\eta^w_{k_w},\qquad\Pr(r\mid k_w)=A_{r,k_w},\qquad\textstyle\sum_rA_{r,k_w}=1 .
+$$
+$A$ ($n\times G_w$, columns sum to 1) is estimated; $\boldsymbol\eta^w$ is
+fixed. Within subpopulation $(k_w,r)$, attractive points vary between birds
+according to the winter and summer **attractor distributions**,
+$$
+\mathbf m_1\sim\mathcal N(\boldsymbol\mu^w_{k_w},\boldsymbol\Sigma^w_{k_w}),\quad
+\mathbf m_2\sim\mathcal N(\boldsymbol\mu^s_{k_s},\boldsymbol\Sigma^s_{k_s}),\quad
+\mathbf m_3\mid\mathbf m_1\sim\mathcal N\big(e^{-\delta_w}\mathbf m_1+(1-e^{-\delta_w})\boldsymbol\mu^w_{k_w},\,(1-e^{-2\delta_w})\boldsymbol\Sigma^w_{k_w}\big),
+$$
+where $e^{-\delta_w}$ is the persistence of a bird's winter attractive point
+from the start of the year to the end (estimated, Section 2), movement
+rates $(\theta_{k_w},\sigma_{k_w})$ are shared by all birds in winter
+component $k_w$, and migration times are fixed at the grid values of $r$.
+
+### 1.3 Availability
+
+Each bird starts the year at the stationary distribution of its OU process
+around its own winter attractive point,
+$\mathbf x_0\mid\mathbf m_1\sim\mathcal N(\mathbf m_1,\tfrac{\sigma^2}{2\theta}\mathbf I)$
+(Shull et al., eq. 10). Integrating the transition density over
+$\mathbf x_0,\mathbf m_1,\mathbf m_2,\mathbf m_3$ gives a Gaussian
+distribution for subpopulation $(k_w,r)$ at time $t$. With
+$\gamma_k\equiv\gamma_{0tk}$, $\theta=\theta_{k_w}$, $\sigma=\sigma_{k_w}$ and
+$a_t=e^{-\theta t}+\gamma_1$ (the total weight on $\mathbf m_1$, since
+$\mathbf x_0$ is centred on it):
+$$
+\boldsymbol\mu_t=(e^{-\theta t}+\gamma_1+\gamma_3)\,\boldsymbol\mu^w_{k_w}+\gamma_2\,\boldsymbol\mu^s_{k_s},\qquad
+\mathbf V_t=\frac{\sigma^2}{2\theta}\mathbf I+\gamma_2^2\,\boldsymbol\Sigma^s_{k_s}
++\big(a_t^2+\gamma_3^2+2a_t\gamma_3e^{-\delta_w}\big)\boldsymbol\Sigma^w_{k_w}.
+$$
+Before spring migration ($\gamma_2=\gamma_3=0$, $a_t=1$) this stays at the
+stationary distribution
+$\mathcal N(\boldsymbol\mu^w_{k_w},\boldsymbol\Sigma^w_{k_w}+\tfrac{\sigma^2}{2\theta}\mathbf I)$.
+(Shull et al.'s eq. 24 treats $\mathbf x_0$ as independent of
+$\mathbf m_1$, which gives $e^{-2\theta t}+\gamma_1^2$ in place of $a_t^2$
+and makes the population contract and re-expand during the first weeks of
+the year.)
+Discretized to the grid, this is the **availability** distribution of
+subpopulation $(k_w,r)$ in week $t$: where its birds would be if movement
+alone determined location,
+$$
+T_{k_w,r,t,c}=\frac{\phi(\mathbf x_c;\boldsymbol\mu_t,\mathbf V_t)}{\sum_{g\in D}\phi(\mathbf x_g;\boldsymbol\mu_t,\mathbf V_t)},\quad c\in D;
+\qquad T_{k_w,r,t,c}=0,\quad c\notin D .
+$$
+$T$ involves no unknown parameters at the last stage, and is computed once.
+
+Normalizing each subpopulation over the study area $D$ makes the population
+**closed**: no bird moves into or out of the study region, and any mass a
+subpopulation's Gaussian puts outside $D$ is redistributed inside it. For
+the mallards the in-bounds share of a subpopulation's Gaussian has median
+about 94% but can be as low as 15%.
+
+### 1.4 Landcover and the resource selection function
+
+$L_j(c)$, $j=1,\dots,J$, is the fraction of grid cell $c$ in landcover
+class $j$, divided by that layer's standard deviation over $D$. The
+landcover fractions sum to (about) 1 in every cell, so one class is left
+out as the reference; here it is grassland, leaving $J=7$ classes (trees,
+shrubs, wetland, cropland, built, water, bare). The resource selection
+function is
+$$
+\text{rsf}(c,t)=\exp\Big(\sum_{j=1}^{J}L_j(c)\,\beta_j(t)\Big),
+$$
+where $\beta_j(t)$ is the selection coefficient for class $j$ at time $t$,
+relative to the reference class, per standard deviation of landcover. It is
+shared by all subpopulations. There is no intercept (it would cancel
+below). Each $\beta_j(t)$ is a cyclic cubic spline with a period of one
+year,
+$$
+\beta_j(t)=\sum_{m=1}^{M}B_m(t)\,\alpha_{jm},\qquad\beta_j(t)=\beta_j(t+365),
+$$
+with $M=8$ basis functions, so the selection parameters are the $J\times M$
+matrix $\boldsymbol\alpha$.
+
+### 1.5 Used distributions and the population distribution
+
+The realized ("used") distribution of each subpopulation is its
+availability reweighted by the RSF and renormalized:
+$$
+\boxed{\;V_{k_w,r,t,c}(\boldsymbol\alpha)=\frac{T_{k_w,r,t,c}\;\text{rsf}(c,t)}{\sum_{g\in D}T_{k_w,r,t,g}\;\text{rsf}(g,t)}\;}
+$$
+Each subpopulation is normalized separately, so selection moves birds
+within a subpopulation and never between subpopulations: $A_{r,k_w}$ and
+$\eta^w_{k_w}$ remain proportions of birds. With $\boldsymbol\alpha=0$,
+$V=T$, which is the OU model of `vignette("OU-fullyear")`. The population
+distribution is the mixture
+$$
+\boxed{\;\Pi_t(c;A,\boldsymbol\alpha)=\sum_{k_w=1}^{G_w}\eta^w_{k_w}\sum_{r=1}^{n}A_{r,k_w}\,V_{k_w,r,t,c}(\boldsymbol\alpha)\;}
+$$
+which sums to 1 over $c\in D$ in every week.
+
+### 1.6 Data models
+
+**eBird.** Let $s_t(c)$ be the eBird relative abundance in cell $c$ in week
+$t$, normalized to sum to 1 over the valid cells each week. eBird is
+modeled as an unbiased, homoscedastic, independent measurement of the
+population distribution:
+$$
+\boxed{\;s_t(c)\mid A,\boldsymbol\alpha,\tau^2\;\overset{\text{ind}}{\sim}\;\mathcal N\big(\Pi_t(c;A,\boldsymbol\alpha),\;\tau^2\big),\qquad t\in\{t_1,\dots,t_W\},\;c\in D\;}
+$$
+$$
+\ell^{\text{eBird}}(A,\boldsymbol\alpha,\tau^2)=-\frac{\text{RSS}(A,\boldsymbol\alpha)}{2\tau^2}-\frac{N_{\text{obs}}}{2}\log(2\pi\tau^2),\qquad
+\text{RSS}=\sum_{t}\sum_{c\in D}\big(s_t(c)-\Pi_t(c;A,\boldsymbol\alpha)\big)^2 .
+$$
+For fixed $A$ and $\boldsymbol\alpha$ this is maximized by
+$\hat\tau^2=\text{RSS}/N_{\text{obs}}$, so $\tau^2$ is profiled out:
+$$
+\ell^{\text{eBird}}_p(A,\boldsymbol\alpha)=-\frac{N_{\text{obs}}}{2}\Big[\log\Big(2\pi\,\frac{\text{RSS}(A,\boldsymbol\alpha)}{N_{\text{obs}}}\Big)+1\Big].
+$$
+
+**Telemetry.** Each bird-year's winter and summer components are uncertain:
+from its fitted attractive points (Section 2) it has posterior
+probabilities $z^w_{i,k_w}$ of belonging to each winter component and
+$z^s_{i,k_s}$ to each summer component. Its migration timing is snapped to
+the nearest grid values, $b_i$. Given its components, its row of $A$ is one
+categorical draw from the column of its winter component, so its likelihood
+mixes over the uncertain components:
+$$
+\ell^{\text{tel}}(A)=\sum_{i=1}^N\log\sum_{k_w,k_s}z^w_{i,k_w}\,z^s_{i,k_s}\,A_{r(k_s,b_i),k_w},
+$$
+with $r(k_s,b_i)$ the row of $A$ for summer component $k_s$ and timing
+$b_i$. When every $z$ is 0 or 1 this is $\sum_i\log A_{r_i,k_{w,i}}$.
+Telemetry informs $A$; the selection coefficients are informed by eBird only.
+
+### 1.7 Penalty and objective
+
+Split each coefficient curve into its yearly mean and a seasonal deviation,
+$\beta_j(t)=\bar\beta_j+\delta_j(t)$ with
+$\bar\beta_j=\tfrac{1}{365}\int_0^{365}\beta_j(t)\,dt$. The penalty is
+$$
+\mathcal P(\boldsymbol\alpha)=\lambda_s\sum_{j=1}^{J}\int\beta_j''(t)^2\,dt+\lambda_r\sum_{j=1}^{J}\bar\beta_j^{\,2}
+=\sum_{j=1}^{J}\boldsymbol\alpha_j^\top\big(\lambda_s\mathbf S+\lambda_r\mathbf w\mathbf w^\top\big)\boldsymbol\alpha_j .
+$$
+The first term penalizes seasonal wiggliness; because the spline is cyclic
+the only curves it leaves alone are constants, so $\lambda_s\to\infty$
+gives constant selection. The second shrinks each class's yearly mean
+toward 0 (no selection), which the first cannot do. $\mathbf S$ and
+$\mathbf w$ are fixed matrices computed from the spline basis (with time
+rescaled so one year is one unit). Estimates maximize
+$$
+\boxed{\;\ell_{\text{pen}}(A,\boldsymbol\alpha)=\ell^{\text{eBird}}_p(A,\boldsymbol\alpha)+\ell^{\text{tel}}(A)-\mathcal P(\boldsymbol\alpha)\;}
+$$
+The free parameters are $A$ and $\boldsymbol\alpha$: $(n-1)G_w+JM$ values
+($\tau^2$ is profiled out).
+
+## 2. Fitting algorithm
+
+The model is fit in stages; each stage's estimates are held fixed in the
+stages after it.
+
+**Step 0. Data preparation.** Daily, gap-filled telemetry tracks and the
+weekly eBird raster on a common projected grid (`vignette("imm-data-prep")`).
+
+**Step 1. Individual parameters** (`imm.fit.move`). For each bird-year
+separately, maximize the telemetry likelihood over $\boldsymbol\psi_i$ by
+profile likelihood: for fixed $(\theta,b_1,b_2)$ the attractive points and
+$\sigma$ have a closed-form weighted least squares solution, and
+$(\theta,b_1,b_2)$ are optimized numerically from several starting values,
+with $b_1\in(15,166)$ and $b_2\in(196,350)$. Section 2.1 gives the
+details.
+
+**Step 2. Winter and summer attractor distributions** (`imm.fit.pop`).
+
+1. *Location mixtures.* Fit a Gaussian mixture to the eBird surface in each
+   of the weeks nearest Jan 1 and Jul 1, by weighted EM directly on the
+   grid-cell centres with the eBird abundances as weights. For each number
+   of components up to `G.max`, EM starts from two places (k-means, and an
+   unweighted mixture fit, both on a seeded abundance-weighted resample of
+   the cells), every `mclust` covariance model is fit, and the largest BIC
+   is kept. The variance of a uniform location within a cell
+   ($\text{width}^2/12$ per axis) is added to each component covariance.
+   This gives $(\eta^w_p,\boldsymbol\mu^w_p,\boldsymbol\Sigma^{w,\text{loc}}_p)$
+   and $(\boldsymbol\mu^s_p,\boldsymbol\Sigma^{s,\text{loc}}_p)$.
+2. *Classification.* Classify each bird-year's $\hat{\mathbf m}_{i1}$
+   against the winter location mixture and $\hat{\mathbf m}_{i2}$ against
+   the summer one, giving posterior probabilities $z^w_{i,\cdot}$,
+   $z^s_{i,\cdot}$ (computed in log space) and MAP components.
+3. *Movement rates.* $\theta_{k_w},\sigma_{k_w}$ are the means of
+   $\hat\theta_i,\hat\sigma_i$ over the bird-years whose MAP winter component
+   is $k_w$; likewise $\theta_{k_s},\sigma_{k_s}$ for summer components (the
+   overall mean for a component with no bird-years).
+4. *Attractor mixtures.* Under the OU model, the locations of birds whose
+   attractive points follow $\mathcal N(\boldsymbol\mu,\boldsymbol\Sigma)$
+   follow $\mathcal N(\boldsymbol\mu,\boldsymbol\Sigma+\tfrac{\sigma^2}{2\theta}\mathbf I)$,
+   so $\boldsymbol\Sigma_p=\boldsymbol\Sigma^{\text{loc}}_p-\tfrac{\sigma_p^2}{2\theta_p}\mathbf I$,
+   with each eigenvalue floored at $(1\text{ km})^2$.
+5. *Winter persistence.* Pooling all bird-years and both coordinates,
+   regress $\hat{\mathbf m}_{i3}-\boldsymbol\mu^w_{k_{w,i}}$ on
+   $\hat{\mathbf m}_{i1}-\boldsymbol\mu^w_{k_{w,i}}$ with no intercept; the slope
+   $\hat\rho$ (clipped to $(0,1)$) gives $\hat\delta_w=-\log\hat\rho$.
+
+**Step 3. Availability** (`imm.project.movement`). Lay 10 equally spaced
+values over the range of the fitted $\hat b_{i1}$, and likewise
+$\hat b_{i2}$. For every eBird week $t$, form the $K\times C$ matrix $T_t$
+(subpopulations by in-bounds cells): for every $(k_w,k_s,b_1,b_2)$ compute
+$\boldsymbol\mu_t,\mathbf V_t$, evaluate the log Gaussian density at every
+cell centre and normalize over the in-bounds cells with log-sum-exp. $T_t$
+is never stored: it is replaced by a low-rank factorization
+$T_t\approx\mathbf U_t\mathbf V_t^\top$ from a randomized SVD, with the
+smallest rank whose relative error is below $10^{-5}$. Because the Gaussian
+surfaces are smooth, the rank is small (5 in the first week, when every
+subpopulation is still at one of the winter components, and of order 100
+otherwise) and does not grow with the number of grid cells.
+
+**Step 3b. Landcover and spline basis** (`imm.joint.inf.prep`).
+
+1. Average each landcover layer over each grid cell (`lc.to.grid`,
+   area-weighted); remove from $D$ any grid cell without landcover, and
+   renormalize eBird over the cells that remain.
+2. Drop the reference class and divide each remaining layer by its
+   standard deviation over $D$.
+3. Build the cyclic spline basis $B$ ($W\times M$) at the eBird weeks, its
+   penalty matrix $\mathbf S$ and mean weights $\mathbf w$ (`cyclic.basis`).
+4. Build the eBird matrix $s_t(c)$, and for each bird-year its component
+   probabilities and its timing grid indices (snapping $\hat b_{i1},\hat b_{i2}$
+   to the nearest grid values).
+
+**Step 4. Joint fit of $A$ and $\boldsymbol\alpha$** (`imm.joint.mle`).
+Parameters are a softmax over $n-1$ free logits for each column of $A$, and
+$\boldsymbol\alpha$. At each optimizer step:
+
+1. $\boldsymbol\beta=B\boldsymbol\alpha^\top$ and $\text{rsf}(c,t)=\exp\big(\sum_jL_j(c)\beta_j(t)\big)$.
+2. $Z_{k_w,r,t}=\sum_gT_{k_w,r,t,g}\,\text{rsf}(g,t)$, the normalizing
+   constant of each subpopulation: $Z_t=\mathbf U_t(\mathbf V_t^\top\text{rsf}_t)$.
+3. $\Pi_t(c)=\text{rsf}(c,t)\sum_{k_w,r}\dfrac{\eta^w_{k_w}A_{r,k_w}}{Z_{k_w,r,t}}\,T_{k_w,r,t,c}$,
+   i.e. $\Pi_t=\text{rsf}_t\odot\mathbf V_t\big(\mathbf U_t^\top(\eta A/Z_t)\big)$.
+   This equals the mixture of the $V$'s in 1.5 without ever forming $V$ (or $T$).
+4. Loss $=-\ell^{\text{eBird}}_p-\ell^{\text{tel}}+\mathcal P(\boldsymbol\alpha)$;
+   gradient by automatic differentiation; AdamW update (`torch`), with no
+   weight decay, so $A$ is not shrunk.
+5. Stop when the mean loss over the last 50 steps differs from the mean
+   over the 50 before by less than $10^{-7}$ (relative).
+
+At the optimum, $\hat\tau^2=\text{RSS}/N_{\text{obs}}$. Standard errors come
+from the Hessian of the penalized negative log-likelihood (by automatic
+differentiation), inverted: this is the penalized-likelihood (Bayesian)
+covariance used for GAM confidence bands. It treats everything estimated
+in Steps 1-3 as known and every eBird value as an independent observation,
+so the standard errors are too small.
+
+**Step 4c. Penalty weights** (`OU.RSF.cv`). Repeat Step 4 over a grid of
+$(\lambda_s,\lambda_r)$ with eBird weeks held out, warm-starting each fit
+from the previous one (heaviest penalty first); choose the pair with the
+largest held-out eBird log-likelihood; refit to all weeks.
+
+| Quantity | Estimated in | From |
+|---|---|---|
+| $\hat{\mathbf m}_{ik},\hat b_{i1},\hat b_{i2},\hat\theta_i,\hat\sigma_i$ | Step 1 | telemetry |
+| $\boldsymbol\eta^w,\boldsymbol\mu^w,\boldsymbol\mu^s$ and the location covariances | Step 2 | two eBird weeks |
+| $z^w_i,z^s_i$, $\theta_{k_w},\sigma_{k_w},\theta_{k_s},\sigma_{k_s}$ | Step 2 | Step 1 and the mixtures |
+| $\boldsymbol\Sigma^w,\boldsymbol\Sigma^s$ (attractor), $\delta_w$ | Step 2 | all of the above |
+| $T$ (low rank) | Step 3 | all of the above |
+| $\lambda_s,\lambda_r$ | Step 4c | held-out eBird weeks |
+| $A,\boldsymbol\alpha$ ($\tau^2$ profiled) | Step 4 | 52 eBird weeks, bird probabilities, landcover |
+
+### 2.1 Step 1 in detail: the profile likelihood for one bird-year
+
+This section describes how `OU.fit.animal` and `ou.profile` estimate the
+seven parameters of one bird-year,
+$\boldsymbol\psi=(\theta,\sigma,\mathbf m_1,\mathbf m_2,\mathbf m_3,b_1,b_2)$.
+The bird-year subscript $i$ is dropped.
+
+**Data and likelihood.** The bird-year has locations
+$\mathbf x_1,\dots,\mathbf x_n\in\mathbb R^2$ at times $t_1<\dots<t_n$ (days
+of the year; here $t_j=j$, one location per day, so $n=365$). Write
+$\Delta_j=t_{j+1}-t_j$ for the $n-1$ steps, $\gamma_{jk}\equiv\gamma_{t_j\Delta_jk}$
+for the weight of attractive point $k$ over step $j$ (Section 1.1), and
+$$
+c_j(\theta)=\frac{1-e^{-2\theta\Delta_j}}{2\theta},
+$$
+so that the variance of step $j$ is $\sigma^2c_j\,\mathbf I$. Conditioning
+on the first location, the likelihood is the product of the $n-1$
+transition densities,
+$$
+L(\boldsymbol\psi)=\prod_{j=1}^{n-1}\phi\Big(\mathbf x_{j+1};\;e^{-\theta\Delta_j}\mathbf x_j+\sum_{k=1}^3\gamma_{jk}\mathbf m_k,\;\sigma^2c_j\,\mathbf I\Big).
+$$
+The stationary distribution of $\mathbf x_1$ (Shull et al., eq. 10) is not
+used; with 365 locations it would add little.
+
+**For fixed $(\theta,b_1,b_2)$, this is a linear regression.** The timing
+parameters enter only through the weights $\gamma_{jk}$, and $\theta$ only
+through $\gamma_{jk}$, $e^{-\theta\Delta_j}$ and $c_j$. Once
+$(\theta,b_1,b_2)$ are fixed, all of these are known numbers. Define
+
+- $\mathbf z_j=\mathbf x_{j+1}-e^{-\theta\Delta_j}\mathbf x_j$, the part of
+  each step not explained by where the bird already was, stacked as the
+  rows of the $(n-1)\times2$ matrix $\mathbf Z$;
+- $\boldsymbol\Gamma$, the $(n-1)\times3$ matrix with rows
+  $(\gamma_{j1},\gamma_{j2},\gamma_{j3})$;
+- $\mathbf M$, the $3\times2$ matrix with rows
+  $\mathbf m_1^\top,\mathbf m_2^\top,\mathbf m_3^\top$;
+- $\mathbf C=\text{diag}(c_1,\dots,c_{n-1})$.
+
+Then the model is the multivariate linear regression
+$$
+\mathbf Z=\boldsymbol\Gamma\mathbf M+\mathbf E,\qquad
+\boldsymbol\varepsilon_j\overset{\text{ind}}{\sim}\mathcal N\big(\mathbf 0,\;\sigma^2c_j\,\mathbf I\big),
+$$
+where $\boldsymbol\varepsilon_j^\top$ is row $j$ of $\mathbf E$. The two
+coordinates are two regressions with the same design matrix
+$\boldsymbol\Gamma$ and the same known relative weights $1/c_j$. The log
+likelihood is
+$$
+\log L=-(n-1)\log(2\pi\sigma^2)-\sum_{j=1}^{n-1}\log c_j-\frac{R(\mathbf M)}{2\sigma^2},
+\qquad
+R(\mathbf M)=\text{tr}\big[(\mathbf Z-\boldsymbol\Gamma\mathbf M)^\top\mathbf C^{-1}(\mathbf Z-\boldsymbol\Gamma\mathbf M)\big],
+$$
+where $R(\mathbf M)=\sum_j\lVert\mathbf z_j-\mathbf M^\top\boldsymbol\gamma_j\rVert^2/c_j$
+is the weighted residual sum of squares over both coordinates.
+
+**Maximizing over $\mathbf M$ and $\sigma$ in closed form.**
+
+1. Only the last term involves $\mathbf M$, and for every $\sigma$ it is
+   largest where $R(\mathbf M)$ is smallest. That is the weighted least
+   squares estimate,
+   $$
+   \hat{\mathbf M}=\big(\boldsymbol\Gamma^\top\mathbf C^{-1}\boldsymbol\Gamma\big)^{-1}\boldsymbol\Gamma^\top\mathbf C^{-1}\mathbf Z ,
+   $$
+   which does not depend on $\sigma$. `ou.profile` computes both columns
+   (the $x$ and $y$ coordinates) with one call to `lm.wfit`.
+2. Setting the derivative with respect to $\sigma^2$ to zero gives
+   $$
+   \hat\sigma^2=\frac{R(\hat{\mathbf M})}{2(n-1)},
+   $$
+   the maximum likelihood estimate (dividing by the $2(n-1)$ scalar
+   residuals, not by the residual degrees of freedom). It is floored at
+   $\sigma_{\min}$ (`sigma.min`, default 10 m), which only matters for
+   tracks with long runs of identical locations.
+3. Substituting both back gives the **profile log likelihood** of the
+   three remaining parameters. When the floor does not bind,
+   $$
+   \ell_p(\theta,b_1,b_2)=\log L\big(\theta,b_1,b_2,\hat{\mathbf M},\hat\sigma\big)
+   =-(n-1)\big[\log(2\pi\hat\sigma^2)+1\big]-\sum_{j=1}^{n-1}\log c_j .
+   $$
+   With equal steps ($\Delta_j=1$, as here) every $c_j$ equals the same
+   $c(\theta)$, so
+   $$
+   \ell_p(\theta,b_1,b_2)=-(n-1)\big[\log\big(2\pi\,\hat\sigma^2c(\theta)\big)+1\big],
+   $$
+   where $\hat\sigma^2c(\theta)$ is the ordinary residual sum of squares of
+   the regression, divided by $2(n-1)$. So $(\theta,b_1,b_2)$ are chosen to
+   make the one-day prediction errors as small as possible.
+
+**Maximizing over $(\theta,b_1,b_2)$ numerically.** $\ell_p$ is maximized
+over $\theta\in(0,\theta_{\max})$, $b_1\in$ `spring.mig.window` and
+$b_2\in$ `fall.mig.window` (defaults $\theta_{\max}=3$,
+$(15,166)$ and $(196,350)$). Each parameter is mapped to the real line by
+a scaled logit, e.g. $b_1=15+151\,\text{logit}^{-1}(u_1)$, so the search is
+unconstrained. The search runs from 9 starting values: a $3\times3$ grid of
+$(b_1,b_2)$ at 25%, 50% and 75% of each window, each with $\theta=0.1$.
+From each start, Nelder–Mead is followed by BFGS, and the start with the
+largest $\ell_p$ is kept. Finally $\hat{\mathbf M}$ and $\hat\sigma$ are
+recomputed at the chosen $(\hat\theta,\hat b_1,\hat b_2)$.
+
+**Why profile?** The attractive points are in metres (of order $10^6$ in UTM
+coordinates) while $\theta$ is of order $0.1$ per day and $b_1,b_2$ are in
+days. A direct search over all seven parameters would mix very different
+scales and be poorly conditioned. Profiling solves exactly for the
+parameters that enter linearly and leaves a well-scaled three-dimensional
+search.
+
+**Two properties of the surface.**
+
+- *It has kinks in $b_1$ and $b_2$.* As $b_1$ moves past an observation
+  time, the step containing it switches between the cases in Section 1.1.
+  $\ell_p$ stays continuous but its slope jumps. This, and the possibility
+  of several local maxima, is why the search uses several starts and begins
+  with the derivative-free Nelder–Mead method.
+- *The attractive points are poorly determined when $\theta$ is small.*
+  Every $\gamma_{jk}\le1-e^{-\theta\Delta_j}\approx\theta\Delta_j$, so the
+  columns of $\boldsymbol\Gamma$ shrink with $\theta$, and the variance of
+  $\hat{\mathbf M}$ grows roughly like $\sigma^2/\theta^2$. When
+  $\hat\theta\approx0$ the bird is close to a random walk, there is
+  nothing for the attractive points to attract, and $\hat{\mathbf M}$ is
+  meaningless. Such bird-years are dropped in Section 4.
+
+## 3. Data
+
+`mallard.combined` (from `vignette("imm-data-prep")`) holds 117 mallard
+bird-years of daily, gap-filled telemetry, and the 2022 eBird weekly
+relative abundance on a 100 km grid in the same UTM coordinates, with the
+grid cells outside the study boundary (the Mississippi River basin) flagged
+in `idx.oob.utm`.
+
+Two small changes are made to it here. The eBird layers carry no dates, so
+they are named by the middle day of each eBird week (Jan 4, Jan 11, ...),
+which is how the OU functions find the weeks nearest Jan 1 and Jul 1. And
+eBird outside the study boundary is set to missing, so that the winter and
+summer mixtures of Step 2 are fit to the study area only.
+
+```{r data}
+load("mallard.combined.20261013.Rdata")
+combined <- mallard.combined
+crs.utm <- combined$ani.list[[1]]$crs.utm
+
+W <- nlayers(combined$weekly.crop.utm)
+wk.dates <- as.Date("2022-01-04") + 7*(0:(W-1))
+names(combined$weekly.crop.utm) <- format(wk.dates, "w%Y.%m.%d")
+t.vec <- as.numeric(format(wk.dates, "%j"))        ## 4, 11, ..., 361
+
+v <- values(combined$weekly.crop.utm)
+v[combined$idx.oob.utm, ] <- NA
+values(combined$weekly.crop.utm) <- v
+
+length(combined$ani.list)
+combined$weekly.crop.utm
+```
+
+A map background (US states and Canada) in the same coordinates, and a
+function to map a vector of grid-cell values:
+
+```{r map-setup, warning = FALSE}
+states.bg <- st_transform(st_set_crs(st_as_sf(maps::map("state", plot = FALSE, fill = TRUE)), 4326), crs.utm)
+canada.bg <- st_transform(st_set_crs(st_as_sf(maps::map("world", "Canada", plot = FALSE, fill = TRUE)), 4326), crs.utm)
+rast.template <- combined$weekly.crop.utm[[1]]
+grid.xy <- coordinates(rast.template)
+
+## vals: one value per grid cell; cells not in idx.show are left blank
+map.cells <- function(vals, main, idx.show, pal = "YlOrRd", zlim = NULL, legend = FALSE){
+    r <- raster(rast.template)
+    x <- rep(NA_real_, ncell(r)); x[idx.show] <- vals[idx.show]
+    r <- setValues(r, x)
+    ext <- extent(trim(r))
+    if(is.null(zlim)) zlim <- range(x, na.rm = TRUE)
+    plot(r, main = main, col = hcl.colors(50, pal, rev = TRUE), zlim = zlim, legend = legend,
+         xlim = c(ext@xmin, ext@xmax), ylim = c(ext@ymin, ext@ymax), axes = FALSE, box = FALSE)
+    plot(st_geometry(states.bg), add = TRUE, border = adjustcolor("grey30", 0.5))
+    plot(st_geometry(canada.bg), add = TRUE, border = adjustcolor("grey30", 0.5))
+}
+```
+
+## 4. Step 1: individual movement model (`imm.fit.move`)
+
+For `"OU-RSF"` this is identical to `"OU"`: each bird-year gets its own
+$\hat\theta,\hat\sigma,\hat{\mathbf m}_1,\hat{\mathbf m}_2,\hat{\mathbf m}_3,\hat b_1,\hat b_2$,
+stored as `OU.fit`, by the profile likelihood of Section 2.1. As in
+`vignette("OU-fullyear")`, bird-years whose fit has $\hat\theta\approx0$ (no
+attraction, so the attractive points are not identified) would be dropped.
+
+```{r fit-move}
+combined <- imm.fit.move(combined, move.model = "OU-RSF")
+
+fits <- lapply(combined$ani.list, function(a) a$OU.fit)
+ok.theta <- sapply(fits, function(f) !is.null(f) && f$theta > 1e-3)
+cat("removing", sum(!ok.theta), "of", length(ok.theta), "bird-years with theta ~ 0\n")
+combined$ani.list <- combined$ani.list[ok.theta]
+fits <- fits[ok.theta]
+
+b1.all <- sapply(fits, function(f) f$b1); b2.all <- sapply(fits, function(f) f$b2)
+summary(sapply(fits, function(f) f$theta))
+summary(b1.all)
+summary(b2.all)
+```
+
+The fitted winter ($\hat{\mathbf m}_1,\hat{\mathbf m}_3$, blue) and summer
+($\hat{\mathbf m}_2$, red) attractive points of every bird-year, and the
+fitted migration start times:
+
+```{r fig-all-points, fig.height = 4.5}
+m1.all <- t(sapply(fits, `[[`, "m1")); m2.all <- t(sapply(fits, `[[`, "m2")); m3.all <- t(sapply(fits, `[[`, "m3"))
+par(mfrow = c(1,2), mar = c(4,4,3,1))
+plot(st_geometry(states.bg), xlim = range(c(m1.all[,1],m2.all[,1],m3.all[,1])),
+     ylim = range(c(m1.all[,2],m2.all[,2],m3.all[,2])), border = "grey70",
+     main = "Winter (blue) / summer (red) attractive points")
+plot(st_geometry(canada.bg), add = TRUE, border = "grey70")
+for(k in seq_len(nrow(m1.all))) lines(c(m1.all[k,1],m2.all[k,1],m3.all[k,1]), c(m1.all[k,2],m2.all[k,2],m3.all[k,2]),
+                                       col = adjustcolor("grey50", 0.3))
+points(rbind(m1.all, m3.all), pch = 16, cex = 0.5, col = adjustcolor("blue", 0.5))
+points(m2.all, pch = 16, cex = 0.5, col = adjustcolor("red", 0.5))
+plot(b1.all, b2.all, pch = 16, col = adjustcolor("black", 0.5), xlab = "b1: start of spring migration (day)",
+     ylab = "b2: start of fall migration (day)", main = "Fitted migration timing")
+```
+
+## 5. Step 2: winter and summer attractor distributions (`imm.fit.pop`)
+
+Also identical to `"OU"`; the result is stored as `combined$OU.pop.fit`. It
+reports the eBird weeks used, the components chosen, any component whose
+attractor covariance hit the $(1\text{ km})^2$ floor, and the winter
+persistence estimate $\hat\rho=e^{-\hat\delta_w}$. The table counts
+bird-years by their MAP winter and summer components.
+
+```{r fit-pop}
+combined <- imm.fit.pop(combined, move.model = "OU-RSF", G.max = 5,
+                        jan1.date = "2022-01-01", jul1.date = "2022-07-01")
+OU.pop.fit <- combined$OU.pop.fit
+gmm.winter <- OU.pop.fit$gmm.winter; gmm.summer <- OU.pop.fit$gmm.summer
+table(winter = OU.pop.fit$cluster.m1, summer = OU.pop.fit$cluster.m2)
+round(gmm.winter$parameters$pro, 3)     ## eta^w: share of the population in each winter component
+```
+
+How uncertain the component assignments are (the telemetry term in Step 4
+uses these probabilities, not just the MAP components):
+
+```{r z-uncertainty}
+sapply(list(winter = OU.pop.fit$z.m1, summer = OU.pop.fit$z.m2),
+       function(z) c(n = nrow(z), "max prob < 0.9" = sum(apply(z, 1, max) < 0.9),
+                     "max prob < 0.6" = sum(apply(z, 1, max) < 0.6)))
+```
+
+The location mixtures fit to eBird (left) and the attractor distributions
+derived from them (right), for winter (top) and summer (bottom). The
+attractor distributions are narrower by the stationary OU spread
+$\sigma^2/(2\theta)$ of each component.
+
+```{r fig-gmm, fig.height = 7}
+idx.inb <- setdiff(seq_len(ncell(rast.template)), combined$idx.oob.utm)
+par(mfrow = c(2,2), mar = c(1,1,3,1))
+map.cells(predict(OU.pop.fit$gmm.winter.loc, newdata = grid.xy), paste0("Winter locations (G=", gmm.winter$G, ")"), idx.inb)
+map.cells(predict(gmm.winter, newdata = grid.xy), "Winter attractors", idx.inb)
+map.cells(predict(OU.pop.fit$gmm.summer.loc, newdata = grid.xy), paste0("Summer locations (G=", gmm.summer$G, ")"), idx.inb, pal = "YlGn")
+map.cells(predict(gmm.summer, newdata = grid.xy), "Summer attractors", idx.inb, pal = "YlGn")
+```
+
+## 6. Step 3: availability (`imm.project.movement`)
+
+Again identical to `"OU"`. The grid is the eBird grid, and the cells
+outside the study boundary (or with no eBird value) are out of bounds.
+`delta.w` is not given, so the Step 2 estimate is used. The result is the
+low-rank factorization of each week's availability; the ranks show how
+compressible it is.
+
+```{r build-tensor}
+b1.vec <- seq(min(b1.all), max(b1.all), length.out = 10)
+b2.vec <- seq(min(b2.all), max(b2.all), length.out = 10)
+idx.oob <- sort(union(combined$idx.oob.utm, which(is.na(values(rast.template)))))
+
+OU.proj <- imm.project.movement(combined, move.model = "OU-RSF", b1.vec = b1.vec, b2.vec = b2.vec,
+                                t.vec = t.vec, rast.template = rast.template, idx.oob = idx.oob)
+c(subpopulations = OU.proj$K, in.bounds.cells = length(OU.proj$idx.in), weeks = length(t.vec))
+OU.proj$ranks                     ## rank of each week's factorization
+max(OU.proj$errors)               ## largest relative error (tolerance 1e-5)
+```
+
+## 7. Step 3b: landcover and the spline basis (`imm.joint.inf.prep`)
+
+This is the first step that differs from `"OU"`. `imm.joint.inf.prep` takes
+the landcover raster, the number of cyclic spline basis functions for each
+$\beta_j(t)$ (`n.basis`, default 8), and the reference landcover class
+(`ref.layer`, required). The landcover raster here has 8 layers at 1 km
+resolution, each the fraction of the cell in one class, in a different UTM
+zone from the model grid; `lc.to.grid` averages them over the 100 km model
+grid cells.
+
+```{r prep}
+prep <- imm.joint.inf.prep(combined, OU.proj, move.model = "OU-RSF",
+                           landcover = "mallard.lc.utm.tif", n.basis = 8, ref.layer = "grassland")
+prep$L.names
+length(prep$idx.valid)          ## grid cells in the model
+dim(prep$B)                     ## spline basis: weeks x basis functions
+```
+
+Some in-bounds grid cells lie (mostly) outside the landcover raster; they
+are removed from the model, and eBird is renormalized over the cells that
+remain. The share of the in-bounds eBird population in the removed cells,
+over the 52 weeks:
+
+```{r lc-removed}
+v0 <- values(combined$weekly.crop.utm); v0[is.na(v0)] <- 0
+round(range(colSums(v0[prep$idx.oob.lc, ]) / colSums(v0[-idx.oob, ])), 3)
+```
+
+The landcover covariates on the model grid, as fractions of each cell
+(i.e. before dividing by their standard deviations, `prep$L.sd`):
+
+```{r fig-landcover, fig.height = 4.5}
+L.frac <- sweep(prep$L, 2, prep$L.sd, "*")
+par(mfrow = c(2,4), mar = c(1,1,3,1))
+for(j in seq_along(prep$L.names)) map.cells(L.frac[,j], prep$L.names[j], prep$idx.valid, pal = "Viridis", legend = TRUE)
+map.cells(1 - rowSums(L.frac), "reference (grassland + other)", prep$idx.valid, pal = "Viridis", legend = TRUE)
+round(prep$L.sd, 3)
+```
+
+The cyclic spline basis over the year:
+
+```{r fig-basis, fig.height = 3}
+B.daily <- cyclic.basis.predict(prep$basis, 1:365)
+par(mar = c(4,4,1,1))
+matplot(1:365, B.daily, type = "l", lty = 1, xlab = "Day of year", ylab = "Basis function")
+```
+
+## 8. Step 4: joint fit (`imm.joint.mle`)
+
+### Memory check
+
+Before optimizing, `OU.RSF.mem.check` reports how much memory the fit will
+need. The only large objects are the low-rank availability factors, held
+on the `torch` device in single precision: $4W(K+C)R$ bytes for $W$ weeks,
+$K$ subpopulations, $C$ model cells and rank $R$ (plus a double-precision
+copy for the standard errors). Neither $T$ nor the reweighted
+distributions $V$ are ever formed (Section 2, Step 4).
+
+```{r mem-check}
+mem <- OU.RSF.mem.check(prep, OU.proj, se.fit = TRUE)
+```
+
+### No selection
+
+For comparison, the same model with $\boldsymbol\alpha=0$ (`fit.rsf =
+FALSE`): availability only, which is the OU model on these grid cells.
+
+```{r fit-no-rsf}
+fit0 <- OU.RSF.joint.mle(prep, OU.proj, fit.rsf = FALSE)
+c(converged = fit0$converged, steps = fit0$n.steps.run)
+```
+
+### Choosing the penalty weights (Step 4c)
+
+`OU.RSF.cv` holds out every fourth eBird week in turn (4 folds), and scores
+each $(\lambda_s,\lambda_r)$ by the eBird log-likelihood of the held-out
+weeks. `no.rsf` is the same score for the model without selection.
+
+```{r cv}
+cv <- OU.RSF.cv(prep, OU.proj, lambda.s.grid = c(1, 10, 100),
+                lambda.r.grid = c(0.1, 1, 10), n.folds = 4, verbose = FALSE)
+cv$no.rsf
+xtabs(round(ll.holdout) ~ lambda.s + lambda.r, cv$cv)
+cv$best
+```
+
+### The fit
+
+```{r fit-A}
+fit <- imm.joint.mle(prep, move.model = "OU-RSF", OU.proj = OU.proj,
+                     lambda.s = cv$best$lambda.s, lambda.r = cv$best$lambda.r,
+                     init.fit = fit0, se.fit = TRUE)
+c(converged = fit$converged, steps = fit$n.steps.run)
+```
+
+```{r fit-summary}
+data.frame(model = c("no selection", "OU-RSF"),
+           tau2 = signif(c(fit0$tau2.hat, fit$tau2.hat), 3),
+           eBird.RSS = signif(c(fit0$rss, fit$rss), 3),
+           ll.eBird = round(c(fit0$ll.ebird, fit$ll.ebird)),
+           ll.telemetry = round(c(fit0$ll.telem, fit$ll.telem), 1),
+           penalty = round(c(fit0$penalty, fit$penalty), 1))
+```
+
+```{r fig-loss, fig.height = 3}
+par(mar = c(4,4,2,1))
+plot(fit$lost_history, type = "l", xlab = "Step", ylab = "Penalized negative log-likelihood",
+     main = "Loss trace (started from the no-selection fit)")
+```
+
+## 9. Results
+
+### Selection coefficients through the year
+
+The fitted $\hat\beta_j(t)$: selection for each landcover class relative to
+the reference class, per standard deviation of that class's cover. Positive
+values mean that, among the places a subpopulation could be, cells with
+more of that class hold more birds than availability alone predicts. The
+bands are $\pm2$ standard errors (pointwise, from `vcov.alpha`); as Section 2
+explains, they are too narrow.
+
+```{r fig-beta, fig.height = 4.5}
+beta.daily <- B.daily %*% t(fit$alpha.hat)
+M <- ncol(fit$alpha.hat)
+se.daily <- sapply(seq_along(prep$L.names), function(j){
+    pp <- (j - 1) * M + seq_len(M)
+    sqrt(pmax(rowSums((B.daily %*% fit$vcov.alpha[pp, pp]) * B.daily), 0))
+})
+cols <- hcl.colors(length(prep$L.names), "Dark 3")
+par(mar = c(4,4,2,8), xpd = FALSE)
+matplot(1:365, beta.daily, type = "n", xlab = "Day of year",
+        ylim = range(beta.daily - 2 * se.daily, beta.daily + 2 * se.daily),
+        ylab = expression(hat(beta)[j](t) ~ " (per SD of landcover)"), main = "Time-varying selection coefficients")
+for(j in seq_along(prep$L.names))
+    polygon(c(1:365, 365:1), c(beta.daily[,j] - 2 * se.daily[,j], rev(beta.daily[,j] + 2 * se.daily[,j])),
+            col = adjustcolor(cols[j], 0.2), border = NA)
+matlines(1:365, beta.daily, lty = 1, lwd = 2, col = cols)
+abline(h = 0, col = "grey50", lty = 2)
+legend("topright", inset = c(-0.27, 0), legend = prep$L.names, col = cols, lwd = 2, bty = "n", xpd = TRUE)
+```
+
+The yearly mean $\bar\beta_j$ of each curve, its range over the year, and
+the average pointwise standard error:
+
+```{r beta-table}
+round(data.frame(mean = drop(fit$alpha.hat %*% prep$w), min = apply(beta.daily, 2, min),
+                 max = apply(beta.daily, 2, max), mean.se = colMeans(se.daily), row.names = prep$L.names), 2)
+```
+
+### The resource selection surface
+
+$\log\text{rsf}(c,t)$ at four times of year, relative to the median cell
+(only differences between cells matter). The color scale is capped at the
+2nd and 98th percentiles of each panel, so that a few extreme cells do not
+dominate it.
+
+```{r fig-rsf, fig.height = 3.2}
+wks <- c(1, 14, 27, 40)
+par(mfrow = c(1,4), mar = c(1,1,3,4))
+for(iw in wks){
+    lrsf <- drop(prep$L %*% fit$beta.hat[iw, ])
+    lrsf <- lrsf - median(lrsf[prep$idx.valid])
+    zl <- quantile(lrsf[prep$idx.valid], c(0.02, 0.98))
+    map.cells(pmin(pmax(lrsf, zl[1]), zl[2]), paste0("log rsf, day ", t.vec[iw]), prep$idx.valid,
+              pal = "Viridis", zlim = zl, legend = TRUE)
+}
+```
+
+### Observed and fitted population distributions
+
+eBird (top), the fit without selection (middle), and the OU-RSF fit
+(bottom), at the same four times of year. Each column shares one color
+scale.
+
+```{r fig-fitted, fig.height = 8}
+par(mfrow = c(3,4), mar = c(1,1,3,1))
+zl <- lapply(wks, function(iw) c(0, max(prep$obs[iw,], fit0$pop.fit[iw,], fit$pop.fit[iw,])))
+for(k in seq_along(wks)) map.cells(prep$obs[wks[k],], paste0("eBird, day ", t.vec[wks[k]]), prep$idx.valid, zlim = zl[[k]])
+for(k in seq_along(wks)) map.cells(fit0$pop.fit[wks[k],], paste0("no selection, day ", t.vec[wks[k]]), prep$idx.valid, zlim = zl[[k]])
+for(k in seq_along(wks)) map.cells(fit$pop.fit[wks[k],], paste0("OU-RSF, day ", t.vec[wks[k]]), prep$idx.valid, zlim = zl[[k]])
+```
+
+The eBird residual sum of squares by week, for the two fits:
+
+```{r fig-rss, fig.height = 3.5}
+rss.wk <- function(f) rowSums(((prep$obs - f$pop.fit) * prep$obs.ok)^2)
+par(mar = c(4,4,2,1))
+matplot(t.vec, cbind(rss.wk(fit0), rss.wk(fit)), type = "l", lty = 1, lwd = 2, col = c("grey40", "firebrick"),
+        xlab = "Day of year", ylab = "eBird residual sum of squares", main = "Fit to eBird by week")
+legend("topright", legend = c("no selection", "OU-RSF"), col = c("grey40", "firebrick"), lwd = 2, bty = "n")
+```
+
+The fitted surface can also be rebuilt from the estimates in plain R
+(double precision, from the same low-rank factors), with `ou.pop.combine`:
+
+```{r combine-check}
+pop.fit <- ou.pop.combine(OU.proj, fit$A.hat, gmm.winter, prep$L, fit$beta.hat, idx.valid = prep$idx.valid)
+max(abs(pop.fit - fit$pop.fit)) / max(fit$pop.fit)
+```
+
+## 10. Notes on interpretation
+
+- **Reference class.** Grassland is the reference: it is one of the most
+  common classes (about a third of the study area), so the common level of
+  the seven curves is well determined. A rare reference class is a poor
+  choice: with bare ground (about 2% of the study area) as the reference,
+  the level of every curve is set by a handful of cells, all seven curves
+  come out at or below zero, and the fit to eBird is the same. The
+  landcover fractions do not sum to exactly 1 in every cell (the remainder
+  is whatever the eight classes leave out), so strictly the reference is
+  "grassland and unclassified", shown in the last panel of the landcover
+  figure.
+- **Reading the curves.** Relative to grassland, water and cropland are
+  selected for through most of the year, and tree cover is selected
+  against, most strongly in fall.
+- **Scale.** Grid cells are 100 km, so this is selection among 100 km
+  cells, not fine-scale habitat selection.
+- **Uncertainty.** The standard errors treat the mixtures, movement rates
+  and availability (Steps 1-3) as known, and count every eBird (week, cell)
+  value as an independent observation, so they are too small.
+- **Closed population.** Each subpopulation's availability is normalized
+  over the study area (Section 1.3): no movement into or out of the region.
+- **Winter and summer.** The availability distributions are built from
+  mixtures fit to eBird near Jan 1 and Jul 1, which already reflect
+  habitat. Selection is therefore measured relative to those surfaces.
+- **Penalty weights.** The eBird likelihood treats every (week, cell) value
+  as an independent observation, so it is large relative to the penalty and
+  cross-validation favors weak penalties.
+
+## 11. Illustration: the dynamics of single subpopulations
+
+The population distribution is a mixture of many subpopulations, each a
+winter attractor component, a summer attractor component and one pair of
+migration times $(b_1,b_2)$. This section follows two of them through the
+year:
+
+- winter component 3 to summer component 5, the most common pair among the
+  telemetered bird-years;
+- winter component 5 to summer component 2, a pair with a similar share of
+  the population that winters further west and summers further north.
+
+For each (winter, summer) pair, the migration times shown are the grid cell
+of $(b_1,b_2)$ to which the fitted $A$ gives that pair the most weight.
+For each subpopulation there are three figures:
+
+1. the winter and summer attractor mixtures, with the subpopulation's
+   components highlighted;
+2. its distribution through the year: the OU availability $T$ (top), the
+   OU-RSF used distribution $V$ (middle), and the resource selection surface
+   that turns one into the other (bottom);
+3. its mean location through the year, under OU and OU-RSF.
+
+The distributions here are computed exactly from eq. 24 (not from the
+low-rank factors), at any day. To compare like with like, $T$ is
+renormalized over the model cells $D$ before it is compared with $V$.
+
+```{r subpop-functions}
+idx.in <- OU.proj$idx.in; idx.valid <- prep$idx.valid
+xy <- grid.xy
+ext.in <- extent(trim(setValues(raster(rast.template), replace(rep(NA, ncell(rast.template)), idx.in, 1))))
+xlim.in <- c(ext.in@xmin, ext.in@xmax); ylim.in <- c(ext.in@ymin, ext.in@ymax)
+ri <- ou.row.index(OU.proj$G.s, OU.proj$n.b1, OU.proj$n.b2)
+
+## the subpopulation: (winter kw, summer ks) at the timing grid cell with the
+##  most weight in the fitted A for that pair
+subpop <- function(kw, ks){
+    rows <- ri$table$r[ri$table$ks == ks]
+    r <- rows[which.max(fit$A.hat[rows, kw])]
+    in.pair <- prep$bird.kw == kw & prep$bird.ks == ks
+    list(kw = kw, ks = ks, r = r,
+         b1 = OU.proj$b1.vec[ri$table$ib1[r]], b2 = OU.proj$b2.vec[ri$table$ib2[r]],
+         theta = OU.pop.fit$theta.by.wcluster[kw], sigma = OU.pop.fit$sigma.by.wcluster[kw],
+         mu.w = gmm.winter$parameters$mean[, kw], Sigma.w = gmm.winter$parameters$variance$sigma[, , kw],
+         mu.s = gmm.summer$parameters$mean[, ks], Sigma.s = gmm.summer$parameters$variance$sigma[, , ks],
+         share = gmm.winter$parameters$pro[kw] * fit$A.hat[r, kw], n.birds = sum(in.pair),
+         b1.med = if(any(in.pair)) median(b1.all[in.pair]) else NA,
+         b2.med = if(any(in.pair)) median(b2.all[in.pair]) else NA)
+}
+describe <- function(sp)
+    with(sp, data.frame(winter = kw, summer = ks, b1 = round(b1), b2 = round(b2),
+                        share = round(share, 4), theta = round(theta, 3), sigma.km = round(sigma/1000, 1),
+                        n.bird.years = n.birds, median.b1 = round(b1.med), median.b2 = round(b2.med)))
+
+## OU availability T (exact eq. 24, normalized over the in-bounds cells)
+availability <- function(sp, days){
+    d <- with(sp, ou.eq24.dist(days, b1, b2, theta, sigma, mu.w, Sigma.w, mu.s, Sigma.s, OU.proj$delta.w))
+    T <- matrix(0, length(days), nrow(xy))
+    for(i in seq_along(days)){
+        ld <- dmvnorm2(xy[idx.in, ], d$mean[i, ], d$cov[, , i], log = TRUE)
+        p <- exp(ld - max(ld)); T[i, idx.in] <- p / sum(p)
+    }
+    list(T = T, dist = d)
+}
+## OU-RSF used distribution V = T rsf / sum(T rsf), and T renormalized, over D
+used <- function(T, days){
+    lrsf <- cyclic.basis.predict(prep$basis, days) %*% t(fit$alpha.hat) %*% t(prep$L[idx.valid, , drop = FALSE])
+    rsf <- exp(lrsf - apply(lrsf, 1, max))
+    V <- T.v <- matrix(0, length(days), nrow(xy))
+    T.v[, idx.valid] <- T[, idx.valid] / rowSums(T[, idx.valid, drop = FALSE])
+    V[, idx.valid] <- T[, idx.valid] * rsf; V <- V / rowSums(V)
+    list(V = V, T.v = T.v, lrsf = lrsf)
+}
+
+## plotting helpers (one fixed map extent for every panel)
+map.sub <- function(vals, main, idx.show, pal = "YlOrRd", zlim = NULL, legend = FALSE){
+    x <- rep(NA_real_, ncell(rast.template)); x[idx.show] <- vals[idx.show]
+    r <- setValues(raster(rast.template), x)
+    if(is.null(zlim)) zlim <- range(x, na.rm = TRUE)
+    plot(r, main = main, col = hcl.colors(60, pal, rev = TRUE), zlim = zlim, legend = legend,
+         xlim = xlim.in, ylim = ylim.in, axes = FALSE, box = FALSE, cex.main = 0.95)
+    plot(st_geometry(states.bg), add = TRUE, border = adjustcolor("grey30", 0.45), lwd = 0.6)
+    plot(st_geometry(canada.bg), add = TRUE, border = adjustcolor("grey30", 0.45), lwd = 0.6)
+}
+ellipse <- function(mu, S, k = 2, ...){
+    e <- eigen(S, symmetric = TRUE); a <- seq(0, 2*pi, length.out = 120)
+    lines(t(mu + e$vectors %*% diag(sqrt(pmax(e$values, 0))) %*% rbind(k*cos(a), k*sin(a))), ...)
+}
+mark <- function(p, ...) points(p[1], p[2], pch = 21, bg = "white", cex = 1.3, lwd = 1.5, ...)
+
+## figure 1: the two mixtures, with the subpopulation's components highlighted
+plot.components <- function(sp){
+    par(mfrow = c(1, 2), mar = c(1, 1, 3.5, 1), oma = c(2.2, 0, 0, 0))
+    for(season in c("winter", "summer")){
+        g <- if(season == "winter") gmm.winter else gmm.summer
+        g.loc <- if(season == "winter") OU.pop.fit$gmm.winter.loc else OU.pop.fit$gmm.summer.loc
+        k <- if(season == "winter") sp$kw else sp$ks
+        map.sub(predict(g, newdata = xy), sprintf("%s attractor mixture (%d components)\nhighlighted: component %d (weight %.2f)",
+                tools::toTitleCase(season), g$G, k, g$parameters$pro[k]), idx.in,
+                pal = if(season == "winter") "Blues 3" else "Greens 3")
+        for(j in setdiff(seq_len(g$G), k)){
+            ellipse(g$parameters$mean[, j], g$parameters$variance$sigma[, , j], col = "grey40", lwd = 1, lty = 3)
+            text(g$parameters$mean[1, j], g$parameters$mean[2, j], j, col = "grey30", cex = 0.8)
+        }
+        ellipse(g.loc$parameters$mean[, k], g.loc$parameters$variance$sigma[, , k], col = "black", lwd = 1.5, lty = 2)
+        ellipse(g$parameters$mean[, k], g$parameters$variance$sigma[, , k], col = "red", lwd = 2.5)
+        mark(g$parameters$mean[, k], col = "red")
+    }
+    mtext(paste0("Red: 2-sd ellipse of the component's attractor distribution.  Dashed: its location distribution ",
+                 "(attractor + stationary OU spread).  Dotted grey: the other components."),
+          side = 1, outer = TRUE, line = 1, cex = 0.75)
+}
+
+## figure 2: the subpopulation through the year, OU vs OU-RSF
+plot.dynamics <- function(sp){
+    days <- round(c(4, sp$b1 + 3, sp$b1 + 12, (sp$b1 + sp$b2)/2, sp$b2 + 3, sp$b2 + 12))
+    av <- availability(sp, days); us <- used(av$T, days)
+    par(mfrow = c(3, length(days)), mar = c(0.5, 0.5, 2.6, 0.5), oma = c(2.5, 3.2, 3.4, 4))
+    zl <- lapply(seq_along(days), function(i) c(0, max(us$T.v[i, ], us$V[i, ])))
+    for(i in seq_along(days)){
+        map.sub(us$T.v[i, ], sprintf("day %d", days[i]), idx.valid, zlim = zl[[i]])
+        ellipse(av$dist$mean[i, ], av$dist$cov[, , i], col = "black", lwd = 1, lty = 2)
+        mark(sp$mu.w, col = "blue"); mark(sp$mu.s, col = "darkgreen")
+    }
+    for(i in seq_along(days)){
+        map.sub(us$V[i, ], sprintf("day %d", days[i]), idx.valid, zlim = zl[[i]])
+        mark(sp$mu.w, col = "blue"); mark(sp$mu.s, col = "darkgreen")
+    }
+    for(i in seq_along(days)){
+        l <- rep(NA_real_, nrow(xy)); l[idx.valid] <- us$lrsf[i, ] - median(us$lrsf[i, ])
+        q <- quantile(l[idx.valid], c(0.02, 0.98))
+        map.sub(pmin(pmax(l, q[1]), q[2]), sprintf("day %d", days[i]), idx.valid, pal = "Viridis", zlim = q, legend = TRUE)
+    }
+    mtext(c("OU: availability T", "OU-RSF: used V", "log rsf (relative)"), side = 2, outer = TRUE,
+          at = c(5/6, 1/2, 1/6), line = 1.2, cex = 0.9, font = 2)
+    mtext(sprintf("Winter %d -> summer %d, b1 = day %.0f, b2 = day %.0f  (share of the population %.3f)",
+                  sp$kw, sp$ks, sp$b1, sp$b2, sp$share), side = 3, outer = TRUE, line = 1.4, cex = 1, font = 2)
+    mtext(paste0("Blue / green circles: winter / summer attractor means.  Dashed: 2-sd ellipse of the eq. 24 Gaussian.  ",
+                 "Top two rows share a colour scale in each column."), side = 1, outer = TRUE, line = 1, cex = 0.72)
+}
+
+## figure 3: the subpopulation's mean location through the year
+in.poly <- rasterToPolygons(setValues(raster(rast.template), replace(rep(NA, ncell(rast.template)), idx.in, 1)),
+                            dissolve = TRUE)
+plot.trajectory <- function(sp){
+    day.all <- 1:365
+    av <- availability(sp, day.all); us <- used(av$T, day.all)
+    m.ou <- us$T.v %*% xy; m.rsf <- us$V %*% xy
+    par(mfrow = c(1, 3), mar = c(1, 1, 3, 1))
+    plot(st_geometry(states.bg), xlim = xlim.in, ylim = ylim.in, border = "grey60", lwd = 0.6,
+         main = "Mean location through the year")
+    plot(st_geometry(canada.bg), add = TRUE, border = "grey60", lwd = 0.6)
+    plot(in.poly, add = TRUE, border = "grey35", lwd = 1.2)
+    ellipse(sp$mu.w, sp$Sigma.w, col = "blue", lwd = 1, lty = 3); ellipse(sp$mu.s, sp$Sigma.s, col = "darkgreen", lwd = 1, lty = 3)
+    lines(m.ou, col = "grey25", lwd = 2.5); lines(m.rsf, col = "firebrick", lwd = 2.5)
+    mark(sp$mu.w, col = "blue"); mark(sp$mu.s, col = "darkgreen")
+    legend("bottomleft", c("OU (availability)", "OU-RSF (used)", "winter / summer attractor"),
+           col = c("grey25", "firebrick", "blue"), lwd = c(2.5, 2.5, NA), pch = c(NA, NA, 21), pt.bg = "white",
+           bty = "n", cex = 0.8)
+    par(mar = c(4.5, 4.5, 3, 1))
+    for(j in 1:2){
+        matplot(day.all, cbind(m.ou[, j], m.rsf[, j]) / 1000, type = "l", lty = 1, lwd = 2, col = c("grey25", "firebrick"),
+                xlab = "Day of year", ylab = c("Easting (km)", "Northing (km)")[j], main = c("Mean easting", "Mean northing")[j])
+        abline(v = c(sp$b1, sp$b2), lty = 2, col = "grey50")
+        mtext(c("b1", "b2"), side = 3, at = c(sp$b1, sp$b2), line = 0.1, cex = 0.7, col = "grey40")
+    }
+}
+```
+
+### Winter component 3 to summer component 5
+
+```{r subpop-1}
+sp1 <- subpop(kw = 3, ks = 5)
+describe(sp1)
+```
+
+This pair holds most of the telemetered bird-years. Its winter attractor
+covariance hit the $(1\text{ km})^2$ floor, so the red ellipse is nearly a
+line along the Mississippi: the whole winter spread of these birds is the
+stationary spread of the OU process. The migration times shown are those
+the fit favours for this pair, which are earlier than the median of its
+bird-years.
+
+```{r subpop-1-components, fig.width = 10, fig.height = 4.8}
+plot.components(sp1)
+```
+
+```{r subpop-1-dynamics, fig.width = 14, fig.height = 7.8}
+plot.dynamics(sp1)
+```
+
+```{r subpop-1-trajectory, fig.width = 13, fig.height = 4.6}
+plot.trajectory(sp1)
+```
+
+### Winter component 5 to summer component 2
+
+```{r subpop-2}
+sp2 <- subpop(kw = 5, ks = 2)
+describe(sp2)
+```
+
+This subpopulation winters further west and summers in the Prairie
+Provinces. Its winter attractor covariance also hit the floor, so only the
+red circle at its mean is visible. It moves more slowly (smaller $\theta$)
+and more widely (larger $\sigma$) than the first, so its migrations take
+longer and its distribution is wider in transit.
+
+```{r subpop-2-components, fig.width = 10, fig.height = 4.8}
+plot.components(sp2)
+```
+
+```{r subpop-2-dynamics, fig.width = 14, fig.height = 7.8}
+plot.dynamics(sp2)
+```
+
+```{r subpop-2-trajectory, fig.width = 13, fig.height = 4.6}
+plot.trajectory(sp2)
+```
+
+Under OU, each subpopulation's mean location sits at its attractors except
+during migration. Under OU-RSF, selection pulls the distribution toward
+cells with more of the selected landcover, so the mean drifts within a
+season and returns from migration along a different path.

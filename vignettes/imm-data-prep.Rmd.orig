@@ -1,0 +1,188 @@
+---
+title: "Preparing telemetry and eBird data for an IMM analysis"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Preparing telemetry and eBird data for an IMM analysis}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 7, fig.height = 5)
+## the mallard data this vignette uses live in the IMMcode working
+##  directory, not the package tree
+knitr::opts_knit$set(root.dir = "../../IMMcode")
+```
+
+This vignette shows how to prepare GPS telemetry and eBird weekly abundance
+data for an integrated movement model (IMM) analysis. At the end:
+
+- each bird-year has a daily track, with missing days filled in,
+- the telemetry and eBird data are in the same UTM coordinates,
+- we know which eBird raster cell each bird starts in, and
+- everything is in one list, `mallard.combined`.
+
+```{r functions, message = FALSE}
+library(imm)
+library(raster)
+library(terra)
+library(sf)
+```
+
+## 1. Telemetry data
+
+The data are a list with one element per bird-year. Each element has the bird
+`ID`, the year `yr`, and a data.frame `xyt` of locations (`lon`, `lat`) and
+times (`days.since.2019`, `julian.day`).
+
+```{r data}
+load("springlist.20250305.Rdata")
+str(springlist[[1]])
+```
+
+Some birds do not seem to migrate at all, and are removed.
+
+```{r remove}
+nope <- c(3, 4, 10, 11, 15, 16, 30, 104, 125,
+          166, 167, 181, 211, 233, 277, 285,
+          32, 36, 37, 40, 42, 65, 66, 69, 74,
+          107, 115, 178, 180, 194, 237, 239,
+          246, 8, 84, 93)
+springlist <- springlist[-nope]
+length(springlist)
+```
+
+## 2. Daily UTM locations: `ll2utm`
+
+`ll2utm` converts each bird's locations to UTM (one UTM zone for all birds)
+and puts them on a daily grid at noon (`start.jd = 1.5` is noon on Jan 1).
+With `interp.method = "NoInterp"`, each day gets the location closest in time
+to noon, if it is within 12 hours, and `NA` otherwise. The result is added to
+each bird as `xyt.utm`.
+
+```{r ll2utm}
+mallard.list <- ll2utm(springlist, grid.dt = 1, start.jd = 1.5, end.jd = 365.5, interp.method = "NoInterp")
+str(mallard.list[[1]])
+```
+
+Daily x and y for all birds (gaps are days without a location):
+
+```{r plot-daily, fig.height = 4}
+x.daily <- do.call(rbind,lapply(mallard.list,function(b) b$xyt.utm[,"x"]))
+y.daily <- do.call(rbind,lapply(mallard.list,function(b) b$xyt.utm[,"y"]))
+par(mfrow=c(1,2))
+matplot(t(x.daily),type="l",xlab="Julian Day", ylab="x (utm)")
+matplot(t(y.daily),type="l",xlab="Julian Day", ylab="y (utm)")
+```
+
+## 3. Filling in missing days: `interp.data`
+
+`interp.data` fills in each bird's missing days:
+
+1. bird-years with `max.missing.vals` or more missing days (not counting
+   the first and last 15) are removed from the list,
+2. gaps within each track are filled by linear interpolation, and
+3. the rest (days before the first or after the last location) are filled by
+   k-nearest-neighbor matrix completion across birds
+   (`filling::fill.KNNimpute`, with `k.impute` neighbors).
+
+The filled-in tracks are added to each bird as `x.imp` and `y.imp`. The plots
+show the tracks before (top) and after (bottom) filling in. The matrix
+completion fills values in a random order, so we set the seed.
+
+```{r interp-data, fig.height = 6, warning = FALSE}
+set.seed(1)
+mallard.list <- interp.data(mallard.list,max.missing.vals=60,k.impute=50)
+length(mallard.list)
+
+## matrices of imputed x and y (rows = birds, columns = days)
+X <- do.call(rbind,lapply(mallard.list,function(b) b$x.imp))
+Y <- do.call(rbind,lapply(mallard.list,function(b) b$y.imp))
+```
+
+## 4. eBird data
+
+The eBird Status & Trends weekly relative abundance for mallards in 2022 is a
+lat/lon raster with 52 layers, one per week. Here are every 4th week:
+
+```{r ebird, fig.height = 6}
+load("ebird.latlon.2022.Rdata")
+weekly.rast <- ebird.latlon.2022
+weekly.rast
+plot(weekly.rast[[(1:12)*4]])
+```
+
+We also read in a boundary polygon (the Mississippi River basin), which is
+used to flag raster cells outside the study area.
+
+```{r boundary, warning = FALSE}
+boundary <- st_read("Merged.shp", quiet = TRUE)
+crs.latlon <- crs(weekly.rast)
+crs.utm <- mallard.list[[1]]$crs.utm
+boundary <- st_set_crs(boundary,crs.latlon)
+```
+
+## 5. Combining telemetry and eBird data: `imm.combine`
+
+`imm.combine` crops the eBird raster to the telemetry data (the lat/lon
+range of all locations, plus one raster cell) and reprojects it to the birds'
+UTM zone, here with 50 km cells (`utm.rast.res`). It adds to each bird its
+starting location (`x.strt`, `y.strt`, the first `x.imp`, `y.imp`) and the
+raster cell it is in (`cell.strt` in the UTM raster, `cell.strt.ll` in the
+lat/lon raster). It returns a list with the updated bird list (`ani.list`),
+the cropped rasters (`weekly.crop.ll`, `weekly.crop.utm`), and the raster
+cells outside the boundary (`idx.oob.ll`, `idx.oob.utm`).
+
+```{r imm-combine}
+## bounding box (in lat/lon) of the telemetry, plus one raster cell
+xy.ll <- st_coordinates(st_transform(st_as_sf(data.frame(x=as.numeric(X),y=as.numeric(Y)),coords=c("x","y"),crs=crs.utm),crs.latlon))
+rx <- res(weekly.rast)[1]
+ry <- res(weekly.rast)[2]
+latlon.range <- c(min(xy.ll[,1])-rx,max(xy.ll[,1])+rx,min(xy.ll[,2])-ry,max(xy.ll[,2])+ry)
+
+mallard.combined <- imm.combine(mallard.list,weekly.rast,latlon.range=latlon.range,utm.rast.res=50000,boundary=boundary)
+names(mallard.combined)
+str(mallard.combined$ani.list[[1]][c("x.strt","y.strt","cell.strt","cell.strt.ll")])
+```
+
+The telemetry and eBird data (week 15) in lat/lon and in UTM, the starting
+(Jan 1) locations, and the raster cells they are in:
+
+```{r plot-combined, fig.height = 7}
+mallard.list <- mallard.combined$ani.list
+weekly.crop.latlon <- mallard.combined$weekly.crop.ll
+weekly.crop.utm <- mallard.combined$weekly.crop.utm
+cells.jan1 <- sapply(mallard.list,function(b) b$cell.strt)
+
+par(mfrow=c(2,2))
+plot(weekly.crop.latlon[[15]],main="eBird and GPS in lat/lon")
+lon <- matrix(xy.ll[,1],nrow(X))
+lat <- matrix(xy.ll[,2],nrow(X))
+for(i in 1:nrow(lat)){
+    points(lon[i,],lat[i,],type="l",col=i)
+}
+plot(boundary,add=TRUE,col=NA)
+plot(weekly.crop.utm[[15]],main="eBird and GPS in UTM")
+for(i in 1:nrow(X)){
+    points(X[i,],Y[i,],type="l",col=i)
+}
+plot(weekly.crop.utm[[15]],main="Jan 1 locations")
+points(X[,1],Y[,1],type="b")
+R <- weekly.crop.utm[[15]]
+values(R) <- NA
+values(R)[cells.jan1] <- 1
+plot(R,main="Jan 1 cells")
+```
+
+Number of UTM raster cells outside the boundary, and in total:
+
+```{r oob}
+length(mallard.combined$idx.oob.utm)
+ncell(weekly.crop.utm)
+```
+
+`mallard.combined` is now ready for an IMM analysis, and can be saved:
+
+```{r save, eval = FALSE}
+save(mallard.combined,file="mallard.combined.Rdata")
+```

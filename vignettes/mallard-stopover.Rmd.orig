@@ -1,0 +1,395 @@
+---
+title: "Identifying stopovers and migratory movements in mallard telemetry"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Identifying stopovers and migratory movements in mallard telemetry}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 7, fig.height = 5)
+## the mallard data this vignette uses live in the IMMcode working
+##  directory, not the package tree
+knitr::opts_knit$set(root.dir = "../../IMMcode")
+```
+
+This vignette shows how to take a list of GPS telemetry tracks, convert them
+to UTM coordinates, cluster each track into stopover sites, and split each
+track into "stop" and "migration" segments.
+
+```{r functions, message = FALSE}
+library(imm)
+```
+
+## Data
+
+We assume that the data are a list with one element per bird-year. Each element has the bird
+`ID`, the year `yr`, and a data.frame `xyt` of locations (`lon`, `lat`) and
+times (`days.since.2019`, `julian.day`).
+
+```{r data}
+load("springlist.20250305.Rdata")
+mallard.list <- springlist
+rm(springlist)
+
+str(mallard.list[[1]])
+```
+
+Some birds do not seem to migrate at all, so I've removed them from this work....but if we are just looking at stopovers (or more accurately times when the bird is in central place attraction mode) we could put these birds back in...
+
+```{r remove}
+nope <- c(3, 4, 10, 11, 15, 16, 30, 104, 125,
+          166, 167, 181, 211, 233, 277, 285,
+          32, 36, 37, 40, 42, 65, 66, 69, 74,
+          107, 115, 178, 180, 194, 237, 239,
+          246, 8, 84, 93)
+mallard.list <- mallard.list[-nope]
+length(mallard.list)
+```
+
+## Converting to UTM: `ll2utm`
+
+`ll2utm` adds a data.frame `xyt.utm` to each element, with UTM coordinates
+`x`, `y` (m) and a continuous julian day `jday` (so `floor(jday)` is the
+julian day, and `jday = 150.5` is noon on day 150). It also adds the UTM
+projection used, `crs.utm`. By default all birds use one UTM zone, the one at
+the center of the longitude range of all the data.
+
+```{r ll2utm}
+mallard.list <- ll2utm(mallard.list, lonname = "lon", latname = "lat", tname = "days.since.2019")
+str(mallard.list[[1]])
+```
+
+Here we keep all of the raw fixes, which is what the clustering below needs.
+`ll2utm` can also subset to a julian day window (`start.jd`, `end.jd`), and
+put all birds on a regular time grid (`grid.dt`, in days, or `grid.times`).
+This is how the daily tracks are made for an IMM analysis (see the
+`imm-data-prep` vignette): a daily grid at noon (`start.jd = 1.5` is noon on
+Jan 1), where, with `interp.method = "NoInterp"`, each day gets the location
+closest in time to noon, if it is within 12 hours, and `NA` otherwise. The
+missing days are then filled in by `interp.data`: birds with
+`max.missing.vals` or more missing days are removed, gaps within each track
+are filled by linear interpolation, and days before the first or after the
+last location are filled by k-nearest-neighbor matrix completion across birds
+(`filling::fill.KNNimpute`, with `k.impute` neighbors). The filled-in tracks
+are added to each bird as `x.imp` and `y.imp`.
+
+```{r ll2utm-options, eval = FALSE}
+mallard.daily <- ll2utm(mallard.list, grid.dt = 1, start.jd = 1.5, end.jd = 365.5, interp.method = "NoInterp")
+set.seed(1)
+mallard.daily <- interp.data(mallard.daily, max.missing.vals = 60, k.impute = 50)
+```
+
+With `interp.method = "linear"`, grid times are filled by linear
+interpolation within each bird's fixes, and left `NA` outside them.
+
+## One bird
+
+We first look at one bird.
+
+```{r one-bird}
+# Select the bird
+i <- 30
+## ## some fun examples
+## i=50 ## clear 2-point stopovers
+## i=100
+## Some examples that are more challenging:
+# - no. 12, 17, 20 have very slow migration segments, with lots of small stops
+# - no. 21 has a portion of slow migration
+# - no. 24, 26, 27 have not so clean cuts
+# - no. 30
+
+df = data.frame(x=mallard.list[[i]]$xyt.utm$x,y=mallard.list[[i]]$xyt.utm$y,t=mallard.list[[i]]$xyt.utm$jday)
+plot(df[,1:2],type="b")
+```
+
+### Clustering into stopover sites: `stopover.cluster`
+
+`stopover.cluster` clusters the locations with mean-shift (modal) clustering,
+then cleans up the cluster labels. Modal clustering first estimates the nonparametric density of space use through a kernel smoothing with a fixed bandwidth (by default chosen to be half the median distance between successive points).  The local modes of this density estimate are then found, and every point is assigned to one of these modes by following local gradients up to one of the local modes.  So locations that are far from other locations (like locations while a bird is migrating) typically end up being assigned to a singleton cluster with just that single point, while locations that are close together end up getting grouped together.  Note that clusters aren't just locations close together...they are groups of locations that are linked to the same local mode in the density, so there is not a fixed distance cutoff...just any point that arrives at a mode by following a gradient of the kernel density estimate of the density.  `stopover.cluster` finds the modes and the mode each location is associated with.  The `stopover.cluster` function takes multiple possible inputs:
+
+- `n.nb.for.bw = 1`: the bandwidth is the median distance from each location
+  to its nearest neighbor.
+- `min.stop.time = 3/24`: visits to a cluster lasting less than 3 hours
+  (`jday` is in days) are relabeled. With hourly fixes this is about the
+  same as needing 3 consecutive locations.
+- `min.clust.sep = 0`: clusters are not grouped by distance.
+- `min.switches = 4`, `max.grp.dist = 5000`: clusters less than 5 km apart
+  that the bird switches between at least 4 times are grouped.
+
+```{r cluster-one}
+mallard.list[[i]] <- stopover.cluster(mallard.list[[i]],n.nb.for.bw=1,min.stop.time=3/24,min.clust.sep=0,min.switches=4,max.grp.dist=5000)
+```
+
+Cluster labels (`clust.adj`) over time; locations not in a cluster are grey.
+
+```{r plot-labels, fig.height = 7}
+df=mallard.list[[i]]$xyt.utm
+par(mfrow=c(2,1))
+idx=which(df$jday>1 & df$jday<365)
+plot(df$jday[idx],df$y[idx],pch=20,cex=0.25,col=grey(.5))
+points(df$jday[idx],df$y[idx],col=df$clust.adj[idx])
+plot(df$jday[idx],df$x[idx],pch=20,cex=0.25,col=grey(.5))
+points(df$jday[idx],df$x[idx],col=df$clust.adj[idx])
+```
+
+Grouped labels (`clust.grp`) for days 80-120, where the bird moves back and
+forth between nearby sites.
+
+```{r plot-groups, fig.height = 7}
+par(mfrow=c(2,1))
+idx=which(df$jday>80 & df$jday<120)
+plot(df$jday[idx],df$y[idx],pch=20,cex=0.25,col=grey(.5))
+points(df$jday[idx],df$y[idx],col=df$clust.grp[idx])
+plot(df$jday[idx],df$x[idx],pch=20,cex=0.25,col=grey(.5))
+points(df$jday[idx],df$x[idx],col=df$clust.grp[idx])
+```
+
+#### How the cluster labels are made
+
+Let $s_t = (x_t, y_t)$ be the UTM location (m) at fix $t = 1, \dots, n$, and
+$c_t$ its cluster label. A *visit* is a maximal run of consecutive fixes with
+the same label; `NA` means unlabeled.
+
+**Clustering.** Labels come from mean-shift clustering (`LPCM::ms`) in meters,
+with one bandwidth $h = \text{quantile}_q(d_k)$, where $d_k$ is each point's
+distance to its $k$-th nearest neighbor ($k$ = `n.nb.for.bw`, $q$ =
+`bw.quantile` $= 0.5$). These labels are `clust.orig`.
+
+**`clust.adj`: Idea is to clean up clustering by doing the following:**
+
+0. *Distance grouping* (`min.clust.sep`, 0 = off). Clusters $A$ and $B$ are
+   linked if $\lVert m_A - m_B \rVert <$ `min.clust.sep`, where $m$ is the
+   cluster's mode from the density estimate. Linked clusters, including chains ($A \sim B$,
+   $B \sim C$ gives $A, B, C$), merge and take the smallest label in the group.
+1. *Single-point clusters.* Any cluster with exactly 1 fix becomes `NA`.
+2. *Short visits* (`min.stop.time`). Each fix $i$ gets a time weight
+   $w_i = (t_{i+1} - t_{i-1})/2$, half the gap to the fix before it plus half
+   the gap to the fix after it (at the ends of the track, the missing gap is
+   taken to be the same as the gap on the other side). The time of a visit,
+   $T$, is the sum of $w_i$ over its fixes. A visit with
+   $T <$ `min.stop.time` takes the label of the visits just before and just
+   after it if those are the same cluster; otherwise it becomes `NA`
+   (including visits at the start or end of the track, or next to `NA`). Each
+   pass applies this to all short visits at once, and passes repeat until no
+   visit has $T <$ `min.stop.time`.
+
+**`clust.grp`: back-and-forth grouping (applied to `clust.adj`).**
+
+3. *Shuttling* (`min.switches`, `max.grp.dist`). For each pair of clusters
+   $A, B$: drop `NA`s from the label sequence, keep only fixes labeled $A$ or
+   $B$, and collapse repeats. The number of switches $S_{AB}$ is the number of
+   $A \leftrightarrow B$ changes in that sequence. $A$ and $B$ are linked if
+   $S_{AB} \geq$ `min.switches` and
+   $\lVert \bar{m}_A - \bar{m}_B \rVert <$ `max.grp.dist`, where $\bar{m}$ is
+   the mean location of the cluster's fixes. ($S_{AB} \geq 3$ is exactly when
+   each cluster is visited within the other's time span.) Linked clusters,
+   including chains, merge and take the smallest label in the group.
+   `min.switches = Inf` turns this off.
+4. *Gap filling.* A run of `NA`s whose neighboring visits on both sides are in
+   the same group gets that group's label. `NA` runs at the start or end of
+   the track stay `NA`.
+
+### Splitting into stop and migration segments: `stop.mig.split`
+
+`stop.mig.split` splits `xyt.utm` into `stop.utm` (runs of fixes in one
+cluster, with odd `segment.id`) and `mig.utm` (the fixes between runs, with
+even `segment.id`). Each migration segment also includes the last fix of the
+stop before it and the first fix of the stop after it, flagged with
+`endpt = 1`. It also makes `summary.mig.stop`, with one row per segment.
+
+```{r split-one}
+mallard.list[[i]] <- stop.mig.split(mallard.list[[i]],clust.col="clust.grp")
+head(mallard.list[[i]]$summary.mig.stop)
+```
+
+## All birds
+
+Clustering all birds is slow (mean-shift clustering takes time proportional
+to the square of the number of locations), so the result is saved the first
+time this is run, and loaded after that. Delete the saved file to re-run it.
+
+```{r cluster-all}
+clust.file <- "mallard.list.clustered.Rdata"
+if(file.exists(clust.file)){
+    load(clust.file)
+}else{
+    mallard.list <- stopover.cluster(mallard.list,n.nb.for.bw=1,min.stop.time=3/24,min.clust.sep=0,min.switches=4,max.grp.dist=5000)
+    save(mallard.list,file=clust.file)
+}
+mallard.list <- stop.mig.split(mallard.list,clust.col="clust.grp")
+```
+
+All segment summaries, in one data.frame:
+
+```{r summary-all}
+summary.all <- do.call(rbind,lapply(mallard.list,function(b) b$summary.mig.stop))
+table(summary.all$type)
+```
+
+### Stop and migration locations
+
+Each bird gets its own color, the same in both plots. US state boundaries
+(from the `maps` package) and Canadian province boundaries (from the
+`rnaturalearthdata` package) are projected to the same UTM zone as the data,
+and drawn behind the tracks.
+
+```{r plot-setup}
+n.birds <- length(mallard.list)
+set.seed(1)
+bird.col <- sample(hcl.colors(n.birds, "Dynamic"))
+xy.all <- do.call(rbind,lapply(mallard.list,function(b) b$xyt.utm[,c("x","y")]))
+xlim <- range(xy.all$x)/1000
+ylim <- range(xy.all$y)/1000
+
+## US states and Canadian provinces, in the data's UTM zone, in km
+states <- sf::st_as_sf(maps::map("state",plot=FALSE,fill=TRUE))
+states.km <- sf::st_geometry(sf::st_transform(states,mallard.list[[1]]$crs.utm))/1000
+provinces <- rnaturalearthdata::states50[rnaturalearthdata::states50$admin=="Canada",]
+provinces.km <- sf::st_geometry(sf::st_transform(provinces,mallard.list[[1]]$crs.utm))/1000
+```
+
+```{r plot-stops, fig.height = 6}
+plot(NA,xlim=xlim,ylim=ylim,asp=1,xlab="UTM easting (km)",ylab="UTM northing (km)",main="Stop segments")
+plot(states.km,add=TRUE,border=grey(.6))
+plot(provinces.km,add=TRUE,border=grey(.6))
+for(b in 1:n.birds){
+    s <- mallard.list[[b]]$stop.utm
+    for(k in unique(s$segment.id)){
+        seg <- s[s$segment.id==k,]
+        lines(seg$x/1000,seg$y/1000,col=bird.col[b],lwd=0.5)
+    }
+}
+```
+
+```{r plot-mig, fig.height = 6}
+plot(NA,xlim=xlim,ylim=ylim,asp=1,xlab="UTM easting (km)",ylab="UTM northing (km)",main="Migration segments")
+plot(states.km,add=TRUE,border=grey(.6))
+plot(provinces.km,add=TRUE,border=grey(.6))
+for(b in 1:n.birds){
+    m <- mallard.list[[b]]$mig.utm
+    for(s in unique(m$segment.id)){
+        seg <- m[m$segment.id==s,]
+        lines(seg$x/1000,seg$y/1000,col=bird.col[b],lwd=0.5)
+    }
+}
+```
+
+## Comparing with eBird weekly abundance
+
+One possible use of the stop and migration segments is to compare them with
+population-level data. Here we use the eBird Status & Trends weekly relative
+abundance for mallards in 2022 (the proportion of the population in each
+cell). It is a lat/lon raster with 52 layers, one per week, where layer $w$
+is week $w$.
+
+We crop it to the telemetry data (in lat/lon, with a 3 degree buffer),
+project it to the same UTM projection as the telemetry, and crop it again to
+the UTM range of the telemetry (with a 100 km buffer).
+
+```{r ebird-read}
+load("ebird.latlon.2022.Rdata")
+ebird.ll <- terra::rast(ebird.latlon.2022)
+
+ll.all <- do.call(rbind,lapply(mallard.list,function(b) b$xyt[,c("lon","lat")]))
+ebird.ll <- terra::crop(ebird.ll,terra::ext(min(ll.all$lon)-3,max(ll.all$lon)+3,min(ll.all$lat)-3,max(ll.all$lat)+3))
+ebird.utm <- terra::project(ebird.ll,mallard.list[[1]]$crs.utm)
+ebird.utm <- terra::crop(ebird.utm,terra::ext(min(xy.all$x)-1e5,max(xy.all$x)+1e5,min(xy.all$y)-1e5,max(xy.all$y)+1e5))
+ebird.utm
+
+## copy in km, for plotting with the km-scale tracks and boundaries
+ebird.km <- ebird.utm
+terra::ext(ebird.km) <- terra::ext(as.vector(terra::ext(ebird.utm))/1000)
+```
+
+We plot 6 equally spaced weeks, where week $w$ is julian days $7(w-1)+1$ to
+$7w$. Each panel shows that week's eBird layer (darker = more birds; each
+panel has its own scale), with the parts of the stop or migration segments in
+that week, colored by bird as above.
+
+```{r ebird-weeks}
+weeks <- round(seq(1,52,length.out=6))
+weeks
+
+## plots each week's eBird layer, with the parts of the segments (seg.name =
+##  "stop.utm" or "mig.utm") in that week, colored by bird
+##  - plot.weeks: weeks to plot
+##  - keep: if not NULL, a list (one element per bird) of the segment.ids to
+##          plot for that bird
+##  - ext: if not NULL, c(xmin,xmax,ymin,ymax) (km) to zoom in to
+##  - mfrow: panel layout
+##  - col: if not NULL, one color for all tracks (instead of one per bird)
+plot.week.tracks <- function(seg.name,main,plot.weeks=weeks,keep=NULL,ext=NULL,mfrow=c(2,3),col=NULL){
+    par(mfrow=mfrow,mar=c(1,1,2,1))
+    for(w in plot.weeks){
+        r <- ebird.km[[w]]
+        if(!is.null(ext)){
+            r <- terra::crop(r,terra::ext(ext))
+        }
+        terra::plot(r,col=rev(grey.colors(50,start=0.2,end=1)),legend=FALSE,axes=FALSE,
+                    main=paste0(main,", week ",w," (days ",7*(w-1)+1,"-",7*w,")"),cex.main=0.9)
+        plot(states.km,add=TRUE,border=grey(.5),lwd=0.5)
+        plot(provinces.km,add=TRUE,border=grey(.5),lwd=0.5)
+        for(b in 1:length(mallard.list)){
+            s <- mallard.list[[b]][[seg.name]]
+            s <- s[s$jday>=7*(w-1)+1 & s$jday<7*w+1,]
+            if(!is.null(keep)){
+                s <- s[s$segment.id %in% keep[[b]],]
+            }
+            for(k in unique(s$segment.id)){
+                seg <- s[s$segment.id==k,]
+                lines(seg$x/1000,seg$y/1000,col=ifelse(is.null(col),bird.col[b],col),lwd=1)
+                points(seg$x/1000,seg$y/1000,col=ifelse(is.null(col),bird.col[b],col),pch=20,cex=0.3)
+            }
+        }
+    }
+}
+```
+
+```{r ebird-stops, fig.width = 9, fig.height = 7}
+plot.week.tracks("stop.utm","Stops")
+```
+
+```{r ebird-mig, fig.width = 9, fig.height = 7}
+plot.week.tracks("mig.utm","Migration")
+```
+
+### Migration that ends in a long stop
+
+Next we look only at the migration segments that end in a stop lasting at
+least one week (stop `total.time` $\geq 7$ days in `summary.mig.stop`), since
+the following stop suggests the bird moved to a new site rather than making a
+short local move. For each bird, these are the migration segments with
+`segment.id` one less than a long stop.
+
+```{r long-stop-mig}
+mig.to.long.stop <- lapply(mallard.list,function(b){
+    s <- b$summary.mig.stop
+    ids <- s$segment.id[s$type=="stop" & s$total.time>=7]-1
+    ids[ids %in% b$mig.utm$segment.id]
+})
+## number of these migration segments, and birds with at least one
+sum(sapply(mig.to.long.stop,length))
+sum(sapply(mig.to.long.stop,length)>0)
+```
+
+We plot these (in red) for weeks 8-16 (late February to April), zoomed in to where
+these segments are in those weeks: the 1st to 99th percentiles of their x and
+y locations, with a 100 km buffer (so a few outlying locations do not set the
+zoom; their tracks are cut off at the edge of the plot).
+
+```{r long-stop-mig-ext}
+weeks.spring <- 8:16
+xy.sel <- do.call(rbind,lapply(1:length(mallard.list),function(b){
+    m <- mallard.list[[b]]$mig.utm
+    m[m$segment.id %in% mig.to.long.stop[[b]] & m$jday>=7*(min(weeks.spring)-1)+1 & m$jday<7*max(weeks.spring)+1,c("x","y")]
+}))
+ext.spring <- unname(c(quantile(xy.sel$x,c(.01,.99))/1000+c(-100,100),quantile(xy.sel$y,c(.01,.99))/1000+c(-100,100)))
+ext.spring
+```
+
+```{r long-stop-mig-plot, fig.width = 9, fig.height = 10}
+plot.week.tracks("mig.utm","Migration to long stop",plot.weeks=weeks.spring,keep=mig.to.long.stop,
+                 ext=ext.spring,mfrow=c(3,3),col="red")
+```

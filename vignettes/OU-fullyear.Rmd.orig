@@ -1,0 +1,497 @@
+---
+title: "A time-varying OU population model for golden eagles"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{A time-varying OU population model for golden eagles}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 8, fig.height = 4)
+## the golden eagle data/results this vignette uses live in the sibling
+##  IMMcode working directory, not the package tree
+knitr::opts_knit$set(root.dir = "../../IMMcode")
+```
+
+This vignette explains and demonstrates the `move.model = "OU"` option of
+`imm.fit.move`/`imm.fit.pop`/`imm.project.movement`/`imm.joint.inf.prep`/
+`imm.joint.mle`: a full-annual-cycle individual *and* population movement
+model, from Shull et al. (In Review), fit here to
+golden eagle telemetry (`goea.Rdata`) and eBird relative abundance
+(`goea-eBird-agg.Rdata`). It mirrors the two-source (telemetry + eBird)
+likelihood approach used for mallards (`vignette("nimm-example")`), with a
+parametric (Gaussian-mixture) spatial model in place of nimm's spline
+basis, and `torch`/AdamW in place of base-R `optim` for the final fit
+(mirroring nimm's `imm.joint.mle`).
+
+This vignette runs the full pipeline live, starting from the raw
+telemetry (`goea.Rdata`) and eBird relative-abundance (`goea-eBird-agg.Rdata`)
+files (available upon request from hanks@psu.edu).
+
+We begin by loading the important packages and importing a map of US states.
+
+```{r libs, message = FALSE}
+library(imm)
+library(raster); library(sf); library(mclust); library(maps)
+set.seed(1)   ## filling::fill.KNNimpute (inside interp.data, below) is not
+              ##  deterministic run to run otherwise
+crs.proj <- "ESRI:102008"
+states.bg <- st_transform(st_set_crs(st_as_sf(maps::map("state", plot = FALSE, fill = TRUE)), 4326), crs.proj)
+```
+
+## 1. Individual movement model (`imm.fit.move(move.model="OU")`; eqs 5-9)
+
+In the IMM-OU model, we assume that each bird-year's location $\mathbf{x}_t$ follows a time-varying
+Ornstein-Uhlenbeck process with three attractive points -- winter 1
+($\mathbf{m}_1$), summer ($\mathbf{m}_2$), winter 2 ($\mathbf{m}_3$) --
+switching at spring/fall migration times $b_1 < b_2$:
+$$
+d\mathbf{x}_t = -\theta\big(\mathbf{x}_t - \mathbf{m}_{k(t)}\big)\,dt + \sigma\, d\mathbf{W}_t,
+\qquad k(t) = \begin{cases}1 & t<b_1\\ 2 & b_1\le t<b_2\\ 3 & t\ge b_2\end{cases}
+$$
+with exact transition density (eq. 6 from Shull et al.)
+$$
+\mathbf{x}_{t+\Delta}\mid \mathbf{x}_t \sim
+\mathcal N\!\Big(e^{-\theta\Delta}\mathbf{x}_t+\gamma_{t\Delta 1}\mathbf m_1+\gamma_{t\Delta 2}\mathbf m_2+\gamma_{t\Delta3}\mathbf m_3,\;
+\tfrac{\sigma^2}{2\theta}(1-e^{-2\theta\Delta})\mathbf I\Big),
+$$
+$\gamma_{t\Delta1}+\gamma_{t\Delta2}+\gamma_{t\Delta3}=1-e^{-\theta\Delta}$
+(eq. 7), with $\gamma_{t\Delta1},\gamma_{t\Delta2}$ given by the 6
+piecewise cases of eqs. 8-9.  Note that all $\gamma$ variables depend on the migration timing parameters for each individual ($b_1$ and $b_2$ are the start times of a bird-year's spring and fall migration, respectively).
+
+We fit this model for each bird-year independently.  Details on estimation are as follows.  We first fill in gaps in the telemetry data using `interp.data`, keeping only
+bird-years missing $<30$ days and filling in gaps with linear interpolation + matrix
+completion for the rest.  We then estimate parameters for each bird year using maximum likelihood.  
+
+Details on the MLE algorithm used: For fixed $(\theta,b_1,b_2)$, eq. 6 is linear-Gaussian in
+$(\mathbf m_1,\mathbf m_2,\mathbf m_3,\sigma)$, and thus these parameters have a closed-form (weighted least squares) solution (implemented in `ou.profile`); only
+$(\theta,b_1,b_2)$ need to be optimized numerically.  The code in `OU.fit.animal` does this by trying multiple starts and returning the optimal result. 
+
+```{r data-and-fit}
+load("goea.Rdata")             ## goea$X,Y: [821 bird-years x 366 days] lon/lat; id,yr
+load("goea-eBird-agg.Rdata")   ## eagle.agg: weekly RasterBrick (2019), LAEA proj
+
+## Creating a list of movement data by bird-year
+X <- goea$X; Y <- goea$Y
+n.day <- ncol(X)
+bad <- X < -170 | X > -50 | Y < 20 | Y > 75   ## clearly-bad GPS fixes
+bad[is.na(bad)] <- FALSE
+X[bad] <- NA; Y[bad] <- NA
+
+Xp <- Yp <- matrix(NA_real_, nrow(X), n.day)
+for(i in seq_len(nrow(X))){
+    ok <- !is.na(X[i,]) & !is.na(Y[i,])
+    if(any(ok)){
+        xy <- st_coordinates(st_transform(
+            st_as_sf(data.frame(lon = X[i,ok], lat = Y[i,ok]), coords = c("lon","lat"), crs = 4326), crs.proj))
+        Xp[i,ok] <- xy[,1]; Yp[i,ok] <- xy[,2]
+    }
+}
+
+ani.list <- vector("list", nrow(X))
+for(i in seq_len(nrow(X)))
+    ani.list[[i]] <- list(id = goea$id[i], yr = goea$yr[i], crs.utm = crs.proj,
+                           xyt.utm = data.frame(x = Xp[i,], y = Yp[i,]))
+
+## Telemetry is very incomplete for many bird-years; keep only the
+##  near-complete ones (<30 missing days of 366) and fill their remaining
+##  small gaps (interp.data: linear interpolation, then KNN matrix
+##  completion across bird-years)
+n.before <- length(ani.list)
+ani.list <- interp.data(ani.list, max.missing.vals = 30, k.impute = 50,
+                         xyt.name = "xyt.utm", ignore.ends = 15, plot = FALSE)
+cat("bird-years:", n.before, "->", length(ani.list), "(good coverage, gap-filled)\n")
+
+eagle.ll <- projectRaster(eagle.agg, crs = "+proj=longlat +datum=WGS84 +no_defs")
+combined <- imm.combine(ani.list, eagle.ll, buffer = 2)
+
+combined <- imm.fit.move(combined, move.model = "OU")
+
+## A handful of bird-years converge to theta ~ 0 (an unattracted,
+##  near-random-walk fit: m1/m2/m3 become unidentified and numerically
+##  meaningless); drop them.
+fits <- lapply(combined$ani.list, function(a) a$OU.fit)
+ok.theta <- sapply(fits, function(f) !is.null(f) && f$theta > 1e-3)
+cat("removing", sum(!ok.theta), "of", length(ok.theta), "bird-years with theta ~ 0\n")
+combined$ani.list <- combined$ani.list[ok.theta]
+fits <- fits[ok.theta]
+
+theta.all <- sapply(fits, function(f) f$theta); sigma.all <- sapply(fits, function(f) f$sigma)
+b1.all <- sapply(fits, function(f) f$b1); b2.all <- sapply(fits, function(f) f$b2)
+
+cat(length(combined$ani.list), "bird-years, theta range", round(range(theta.all), 2),
+    ", b1 range", round(range(b1.all), 1), ", b2 range", round(range(b2.all), 1), "\n")
+```
+
+As an example fit, here is one bird-year's track with its fitted $\mathbf{m}_1,\mathbf{m}_2,\mathbf{m}_3$, and all
+the telemetry points:
+
+```{r fig-one-bird}
+a <- combined$ani.list[[1]]; f <- fits[[1]]
+plot(a$x.imp, a$y.imp, type = "o", pch = 16, cex = 0.5, col = "grey40", asp = 1,
+     xlab = "x", ylab = "y", main = paste0(a$id, " (", a$yr, ")"))
+points(rbind(f$m1, f$m3), pch = 17, col = "blue", cex = 1.5)
+points(rbind(f$m2), pch = 17, col = "red", cex = 1.5)
+```
+
+Here we plot all estimated winter and summer points for the available golden eagle telemetry data.
+```{r fig-all-points, fig.height = 5}
+m1.all <- t(sapply(fits, `[[`, "m1")); m2.all <- t(sapply(fits, `[[`, "m2")); m3.all <- t(sapply(fits, `[[`, "m3"))
+plot(st_geometry(states.bg), xlim = range(c(m1.all[,1],m2.all[,1],m3.all[,1])),
+     ylim = range(c(m1.all[,2],m2.all[,2],m3.all[,2])), border = "grey70", asp = 1,
+     main = "Winter (m1,m3, blue) / summer (m2, red) points, all bird-years")
+for(k in seq_len(nrow(m1.all))) lines(c(m1.all[k,1],m2.all[k,1],m3.all[k,1]), c(m1.all[k,2],m2.all[k,2],m3.all[k,2]),
+                                       col = adjustcolor("grey50", 0.3))
+points(rbind(m1.all, m3.all), pch = 16, cex = 0.5, col = adjustcolor("blue", 0.5))
+points(m2.all, pch = 16, cex = 0.5, col = adjustcolor("red", 0.5))
+```
+
+## 2. Population model for winter and summer eBird data using spatial GMMs (`imm.fit.pop(move.model="OU")`)
+
+In our IMM-OU model, we fit 2 two Gaussian Mixture Models (GMMs) to the
+eBird relative-abundance surface at the weeks closest to Jan 1 and Jul 1,
+by weighted EM on the raster cell centres with the abundances as weights:
+$$\pi^w_0(\mathbf x)=\sum_{p=1}^{G_w}\eta^w_p\,\mathcal N(\mathbf x;\boldsymbol\mu^w_p,\boldsymbol\Sigma^{w,\text{loc}}_p),
+\qquad \pi^s_0(\mathbf x)=\sum_{p=1}^{G_s}\eta^s_p\,\mathcal N(\mathbf x;\boldsymbol\mu^s_p,\boldsymbol\Sigma^{s,\text{loc}}_p).$$
+These are distributions of *locations*. Under the OU model, the locations of
+birds whose attractive points follow $\mathcal N(\boldsymbol\mu,\boldsymbol\Sigma)$
+are spread around them by the stationary variance $\tfrac{\sigma^2}{2\theta}\mathbf I$,
+so the **population-level** distribution of the winter and summer attractive
+points has $\boldsymbol\Sigma_p=\boldsymbol\Sigma^{\text{loc}}_p-\tfrac{\sigma_p^2}{2\theta_p}\mathbf I$
+(using each component's movement rates), distinct from any one bird's own
+$(\mathbf m_1,\mathbf m_2)$. Each bird-year's $\mathbf m_1,\mathbf m_3$
+(resp. $\mathbf m_2$) are classified against $\pi^w_0$ (resp.
+$\pi^s_0$), giving posterior probabilities for each component and a MAP component.  Thus, each bird year has been fit with an individual model, resulting in an estimate of their individual winter and summer attractive points, and then classified into the mixture components for winter and summer.  The location mixtures and attractor distributions are shown below.  We also show a table of the count of bird years that go from each winter mixture component to each summer mixture component (MAP).  Our IMM-OU model will treat these winter and summer attractor distributions as fixed and try to estimate the timing of when birds from each mixture component migrate.  `imm.fit.pop` also estimates the persistence $e^{-\delta_w}$ of each bird's winter attractive point from $\mathbf m_1$ to $\mathbf m_3$.
+
+In 'imm.fit.pop', G.max is the maximum number of GMM mixture components you want to consider.  The function will choose the best mixture model (using BIC as the criterion) with less than or equal to G.max components, over all of `mclust`'s covariance models.
+```{r fig-gmm, fig.height = 6.5}
+combined <- imm.fit.pop(combined, move.model = "OU", G.max = 5)
+OU.pop.fit <- combined$OU.pop.fit
+gmm.winter <- OU.pop.fit$gmm.winter; gmm.summer <- OU.pop.fit$gmm.summer
+rast.trim <- trim(combined$weekly.crop.utm[[1]])   ## same default imm.project.movement uses
+grid.xy <- coordinates(rast.trim)
+par(mfrow = c(2,2), mar = c(2,2,3,1))
+for(g in list(list(OU.pop.fit$gmm.winter.loc,"Winter locations","YlOrRd"), list(gmm.winter,"Winter attractors","YlOrRd"),
+              list(OU.pop.fit$gmm.summer.loc,"Summer locations","YlGn"), list(gmm.summer,"Summer attractors","YlGn"))){
+    r <- setValues(raster(rast.trim), predict(g[[1]], newdata = grid.xy))
+    plot(r, main = paste0(g[[2]], " (G=", g[[1]]$G, ")"), col = hcl.colors(50, g[[3]], rev = TRUE), legend = FALSE)
+    plot(st_geometry(states.bg), add = TRUE, border = adjustcolor("grey30", 0.5))
+}
+table(winter = OU.pop.fit$cluster.m1, summer = OU.pop.fit$cluster.m2)
+```
+
+## 3. Precomputing the population distribution at time $t$ (eq. 24) (`imm.project.movement(move.model="OU")`)
+
+Integrating eq. 6 over each bird's starting location (eq. 10: the
+stationary distribution around its own winter attractive point,
+$\mathbf x_0\mid\mathbf m_1\sim\mathcal N(\mathbf m_1,\tfrac{\sigma^2}{2\theta}\mathbf I)$) and over
+$\mathbf m_1\sim\mathcal N(\boldsymbol\mu_w,\boldsymbol\Sigma_w)$,
+$\mathbf m_2\sim\mathcal N(\boldsymbol\mu_s,\boldsymbol\Sigma_s)$,
+$\mathbf m_3\mid\mathbf m_1\sim\mathcal N(e^{-\delta_w}\mathbf m_1+(1-e^{-\delta_w})\boldsymbol\mu_w,(1-e^{-2\delta_w})\boldsymbol\Sigma_w)$ (eq. 17), and fixing $\gamma_{0t,k}$ as above from time 0,
+gives an equation for the full population dynamics of birds moving under the IMM-OU model. With $a_t=e^{-\theta t}+\gamma_{0t,1}$ (the total weight on $\mathbf m_1$, since $\mathbf x_0$ is centred on it):
+$$
+\pi_t(\mathbf x)=\mathcal N\!\Big(\mathbf x;\;
+(e^{-\theta t}+\gamma_{0t,1}+\gamma_{0t,3})\boldsymbol\mu_w+\gamma_{0t,2}\boldsymbol\mu_s,\;\;
+\tfrac{\sigma^2}{2\theta}\mathbf I+\gamma_{0t,2}^2\boldsymbol\Sigma_s+
+\big(a_t^2+\gamma_{0t,3}^2+2a_t\gamma_{0t,3}e^{-\delta_w}\big)\boldsymbol\Sigma_w\Big)
+$$
+Before spring migration this stays at the stationary distribution
+$\mathcal N(\boldsymbol\mu_w,\boldsymbol\Sigma_w+\tfrac{\sigma^2}{2\theta}\mathbf I)$. (Shull et al.'s eq. 24 treats the starting location as independent of $\mathbf m_1$, which gives $e^{-2\theta t}+\gamma_{0t,1}^2$ in place of $a_t^2$ and makes the population contract and re-expand early in the year.)
+
+If instead a specific starting location $\mathbf x_0$ is **known** (rather
+than drawn from the population), the bird's winter attractive point is first
+conditioned on it,
+$\mathbf m_1\mid\mathbf x_0\sim\mathcal N(\tilde{\boldsymbol\mu},\tilde{\boldsymbol\Sigma})$ with
+$\mathbf K=\boldsymbol\Sigma_w(\boldsymbol\Sigma_w+\tfrac{\sigma^2}{2\theta}\mathbf I)^{-1}$,
+$\tilde{\boldsymbol\mu}=\boldsymbol\mu_w+\mathbf K(\mathbf x_0-\boldsymbol\mu_w)$ and
+$\tilde{\boldsymbol\Sigma}=(\mathbf I-\mathbf K)\boldsymbol\Sigma_w$, and then, with
+$a_t=\gamma_{0t,1}+\gamma_{0t,3}e^{-\delta_w}$ (used in Sections 5-6 below):
+$$
+\pi_t(\mathbf x\mid\mathbf x_0)=\mathcal N\!\Big(\mathbf x;\;
+e^{-\theta t}\mathbf x_0+a_t\tilde{\boldsymbol\mu}+\gamma_{0t,3}(1-e^{-\delta_w})\boldsymbol\mu_w+\gamma_{0t,2}\boldsymbol\mu_s,\;\;
+\tfrac{\sigma^2}{2\theta}(1-e^{-2\theta t})\mathbf I+\gamma_{0t,2}^2\boldsymbol\Sigma_s+
+a_t^2\tilde{\boldsymbol\Sigma}+\gamma_{0t,3}^2(1-e^{-2\delta_w})\boldsymbol\Sigma_w\Big)
+$$
+
+We then consider a range of migration timing values.  The code below considers 10 equally spaced values of $b_1$ (spring migration timing) and $b_2$ (fall migration timing) for each subpopulation (as defined by a combination of winter and summer mixture component).  So we consider approximating the entire golden eagle's population dynamics with a combination of up to 2,500 subpopulations, defined by their winter spatial mixture component (up to 5 winter GMM components), summer spatial mixture component (up to 5 summer GMM components), spring migration timing (10 possible values of $b_1$) and fall migration timing (10 possible values of $b_2$).  Each of these subpopulations has completely deterministic dynamics and so we can pre-compute the spatio-temporal distribution of where birds from each subpopulation could be found over time.  Our goal will be to first pre-compute all of these spatio-temporal dynamics, and then use them to estimate which proportion of birds should be in which mixture component using the available eBird and telemetry data.
+
+Let $A$ ($n\times p$: $n=$ summer clusters
+$\times$ $(b_1,b_2)$ combinations, $p=$ winter clusters; columns sum to
+1) be a matrix with elements being the proportion of birds in one of the subpopulations.  For each subpopulation, we precompute the above Gaussian probabilities for each raster grid cell and each week of the year using the imm.project.movement function, normalized over the study area (so the population is closed: no movement into or out of the region).  This results in fixed values for $T$ in the equation below.  `imm.project.movement` stores each week's $T$ (subpopulations by cells) as a low-rank factorization $T_t\approx\mathbf U_t\mathbf V_t^\top$, which is accurate to a relative error of $10^{-5}$ and much smaller than $T$ itself.  The spatio-temporal propotion of birds in a particular cell at time t is given by probabilities of  
+$$
+\Pi_t(\text{cell}) = \sum_{p_w=1}^{p}\eta^w_{p_w}\sum_{r=1}^{n} A_{r,p_w}\;T[p_w,\,k_s(r),\,i_{b_1}(r),\,i_{b_2}(r),\,t,\,\text{cell}].
+$$
+where p indexes winter mixture component with fixed proportion of the population  $\eta^w_{p_w}$, $r$ indexes the combination of summer GMM component and migration timing values
+of $(b_1,b_2)$.
+
+```{r build-tensor}
+wk.dates <- as.Date(sub("^w", "", names(combined$weekly.crop.utm)), format = "%Y.%m.%d")
+t.vec <- as.numeric(format(wk.dates, "%j"))        ## all 52 eBird weeks
+b1.vec <- seq(min(b1.all), max(b1.all), length.out = 10)
+b2.vec <- seq(min(b2.all), max(b2.all), length.out = 10)
+
+OU.proj <- imm.project.movement(combined, move.model = "OU", b1.vec = b1.vec, b2.vec = b2.vec,
+                                 t.vec = t.vec)    ## delta.w: the estimate from imm.fit.pop
+OU.proj$ranks                                      ## rank of each week's factorization
+```
+
+## 4. Inferring $A$ from eBird data (`imm.joint.inf.prep`/`imm.joint.mle`, `move.model="OU"`)
+
+As for nimm, $A$ is estimated by maximizing a likelihood with two pieces.
+(1) eBird: independent Gaussian per (week, cell), shared variance
+$\tau^2$ (profiled out: for given $A$ it is the residual sum of squares
+divided by the number of observations). (2) Telemetry: bird $i$, with
+posterior probabilities $z^w_{i,k_w}$, $z^s_{i,k_s}$ of belonging to each
+winter and summer component and migration timing $b_i$ (snapped to the
+grid), contributes $\log\sum_{k_w,k_s}z^w_{i,k_w}z^s_{i,k_s}A_{r(k_s,b_i),k_w}$.
+`imm.joint.inf.prep` builds the eBird observation matrix and each bird's
+probabilities and timing; `imm.joint.mle` fits $A$ (softmax-with-baseline
+logits) with `torch`/AdamW and automatic differentiation, stopping when the
+loss stops changing.
+
+```{r fit-A}
+OU.prep <- imm.joint.inf.prep(combined, OU.proj, move.model = "OU")
+OU.fit <- imm.joint.mle(OU.prep, move.model = "OU", OU.proj = OU.proj, print.every = 300)
+c(converged = OU.fit$converged, steps = OU.fit$n.steps.run)
+pop.fit <- ou.pop.combine(OU.proj, OU.fit$A.hat, gmm.winter)
+```
+
+```{r fig-fitted, fig.height = 5}
+tau2.hat <- OU.fit$tau2.hat
+cat("tau2.hat =", signif(tau2.hat, 3), "; A column sums:", colSums(OU.fit$A.hat), "\n")
+t.vec <- OU.proj$t.vec
+wks <- round(seq(1, length(t.vec), length.out = 4))
+par(mfrow = c(2,4), mar = c(2,2,3,1))
+for(iw in wks){
+    r <- setValues(raster(rast.trim), OU.prep$obs[iw,])
+    plot(r, main = paste0("t=", t.vec[iw], " (eBird)"), col = hcl.colors(50,"YlOrRd",rev=TRUE), legend = FALSE)
+    plot(st_geometry(states.bg), add = TRUE, border = adjustcolor("grey30",0.5))
+}
+for(iw in wks){
+    r <- setValues(raster(rast.trim), pop.fit[iw,])
+    plot(r, main = paste0("t=", t.vec[iw], " (fitted)"), col = hcl.colors(50,"YlOrRd",rev=TRUE), legend = FALSE)
+    plot(st_geometry(states.bg), add = TRUE, border = adjustcolor("grey30",0.5))
+}
+```
+
+## 5. Wind project risk: where did a bird detected at a wind project likely start?
+
+As an application, we use the fitted model to ask: if a golden eagle is
+present at a wind energy project at some point in the year, where was its
+winter range most likely centered? Section 3's population surface $\Pi_t$
+mixes over tensor components but never tracks the latent winter attractor
+$\mathbf m_1$ (eq. 24's own random winter-range center) as a quantity with
+its own posterior -- for that we need Bayes' rule on the movement model
+itself, not just on which mixture component is active. `find.origin` does
+this in three steps. Write $k=(p_w,r)$ for one tensor component ($p_w$ a
+winter cluster, $r$ a (summer cluster, $b_1$, $b_2$) combination, as in
+Section 3), and recall that $\mathbf x_t$, conditional on $k$, decomposes
+linearly in $\mathbf m_1$ plus independent noise using the same
+$\gamma_{0t,1},\gamma_{0t,2},\gamma_{0t,3}$ weights eq. 24 itself uses:
+$$
+\mathbf x_t\mid k = b_t^{(k)}\,\mathbf m_1+\mathbf N,\qquad
+b_t^{(k)}=e^{-\theta t}+\gamma_{0t,1}+\gamma_{0t,3}e^{-\delta_w},\qquad
+\mathbf N\sim\mathcal N\big(\text{mean}_N^{(k)},\,\text{Var}_N^{(k)}\big),
+$$
+with $\text{mean}_N^{(k)}=\gamma_{0t,3}(1-e^{-\delta_w})\boldsymbol\mu_w+\gamma_{0t,2}\boldsymbol\mu_s$
+and $\text{Var}_N^{(k)}=\tfrac{\sigma^2}{2\theta}\mathbf I+\gamma_{0t,3}^2(1-e^{-2\delta_w})\boldsymbol\Sigma_w+\gamma_{0t,2}^2\boldsymbol\Sigma_s$
+(the $e^{-\theta t}$ term is part of the weight on $\mathbf m_1$, because the
+starting location is the bird's own $\mathbf m_1$ plus stationary noise);
+this reproduces `ou.eq24.dist`'s mean and covariance exactly. Then:
+
+1. $P(k\mid\mathbf x_t)\propto P(k)\,P(\mathbf x_t\mid k)$, with prior
+   $P(k)=\eta^w_{p_w}A_{r,p_w}$ (as in Section 3) and $P(\mathbf x_t\mid k)$
+   the eq. 24 predictive density for component $k$, evaluated exactly at
+   the hit time (not snapped to the tensor's weekly grid).
+2. $P(\mathbf m_1\mid\mathbf x_t,k)$: since $\mathbf m_1$ and $\mathbf x_t$
+   are jointly Gaussian given $k$, with prior
+   $\mathbf m_1\sim\mathcal N(\boldsymbol\mu^w_{p_w},\boldsymbol\Sigma^w_{p_w})$,
+   this is the standard linear-Gaussian (Kalman-filter-style) posterior
+   update of that prior against the observation $\mathbf x_t$.
+3. $P(\mathbf m_1\mid\mathbf x_t)=\sum_k P(\mathbf m_1\mid\mathbf x_t,k)\,P(k\mid\mathbf x_t)$:
+   a Gaussian mixture over $k$, evaluated on the raster grid (the only
+   practical way to get this sum in closed form).
+
+The wind project location below is a hypothetical site in the Canadian
+Rockies of southeastern British Columbia -- not a real project, and
+chosen deliberately to sit well outside the spatial support of any
+cluster in the fitted eBird data.
+
+```{r wind-bayes-setup}
+ou.gamma12 <- imm:::ou.gamma12   ## internal (not exported); used by find.origin below
+b1.vec <- OU.proj$b1.vec; b2.vec <- OU.proj$b2.vec
+theta.w <- OU.pop.fit$theta.by.wcluster; sigma.w <- OU.pop.fit$sigma.by.wcluster
+A.hat <- OU.fit$A.hat
+pro.w <- gmm.winter$parameters$pro
+G.w <- gmm.winter$G; G.s <- gmm.summer$G
+idx.rc <- ou.row.index(G.s, length(b1.vec), length(b2.vec))$table
+
+## Bayes' rule on eq. 24's latent winter attractor m1 itself (steps 1-3
+##  above), rather than just on which mixture component is active.
+find.origin <- function(t.hit, xy.site, OU.proj, OU.fit, OU.pop.fit, delta.w = OU.pop.fit$delta.w){
+    gmm.winter <- OU.pop.fit$gmm.winter; gmm.summer <- OU.pop.fit$gmm.summer
+    theta.w <- OU.pop.fit$theta.by.wcluster; sigma.w <- OU.pop.fit$sigma.by.wcluster
+    A.hat <- OU.fit$A.hat
+    b1.vec <- OU.proj$b1.vec; b2.vec <- OU.proj$b2.vec
+    G.w <- gmm.winter$G; G.s <- gmm.summer$G
+    idx.rc <- ou.row.index(G.s, length(b1.vec), length(b2.vec))$table
+    n.r <- nrow(idx.rc)
+
+    ## prior P(k) = P(winter cluster) * P(row | winter cluster)
+    pro.w <- gmm.winter$parameters$pro
+    prior.k <- sweep(A.hat, 2, pro.w, "*")   ## n.r x G.w
+
+    like.k <- matrix(0, n.r, G.w)
+    mu.post <- array(0, c(n.r,G.w,2))
+    Sigma.post <- array(0, c(2,2,n.r,G.w))
+    for(kw in seq_len(G.w)){
+        mu.w <- gmm.winter$parameters$mean[,kw]; Sigma.w <- gmm.winter$parameters$variance$sigma[,,kw]
+        Sigma.w.inv <- solve(Sigma.w)
+        th <- theta.w[kw]; sg <- sigma.w[kw]
+        for(r in seq_len(n.r)){
+            ks <- idx.rc$ks[r]; b1 <- b1.vec[idx.rc$ib1[r]]; b2 <- b2.vec[idx.rc$ib2[r]]
+            mu.s <- gmm.summer$parameters$mean[,ks]; Sigma.s <- gmm.summer$parameters$variance$sigma[,,ks]
+
+            ## step 1: P(xt|k)
+            dt <- ou.eq24.dist(t.hit, b1, b2, th, sg, mu.w, Sigma.w, mu.s, Sigma.s, delta.w = delta.w)
+            like.k[r,kw] <- dmvnorm2(matrix(xy.site,1,2), dt$mean[1,], dt$cov[,,1])
+
+            ## step 2: P(m1|xt,k). x_t = b.coef*m1 + N, N independent of m1; the
+            ##  starting location x0 = m1 + stationary noise, so e^{-theta t}
+            ##  is part of the weight on m1
+            ##  using eq. 24's own gamma weights.
+            g <- ou.gamma12(0, t.hit, th, b1, b2)
+            g1 <- g[,"g1"]; g2 <- g[,"g2"]; g3 <- (1-exp(-th*t.hit))-g1-g2
+            decay <- exp(-th*t.hit)
+            b.coef <- decay + g1 + g3*exp(-delta.w)
+            mean.N <- g3*(1-exp(-delta.w))*mu.w + g2*mu.s
+            Var.N <- g3^2*(1-exp(-2*delta.w))*Sigma.w + g2^2*Sigma.s + (sg^2/(2*th))*diag(2)
+            Var.N.inv <- solve(Var.N)
+            Sigma.post.k <- solve(Sigma.w.inv + b.coef^2*Var.N.inv)
+            mu.post.k <- Sigma.post.k %*% (Sigma.w.inv%*%mu.w + b.coef*Var.N.inv%*%(xy.site-mean.N))
+
+            mu.post[r,kw,] <- mu.post.k
+            Sigma.post[,,r,kw] <- Sigma.post.k
+        }
+    }
+
+    ## P(k|xt) (Bayes rule)
+    post.k <- prior.k*like.k
+    post.k <- post.k/sum(post.k)
+
+    ## step 3: P(m1|xt), on the raster grid
+    grid.xy.loc <- coordinates(OU.proj$rast.template)
+    dens <- numeric(nrow(grid.xy.loc))
+    for(kw in seq_len(G.w)) for(r in seq_len(n.r)){
+        w <- post.k[r,kw]
+        if(w < 1e-6) next
+        dens <- dens + w*dmvnorm2(grid.xy.loc, mu.post[r,kw,], Sigma.post[,,r,kw])
+    }
+    if(length(OU.proj$idx.oob) > 0) dens[OU.proj$idx.oob] <- 0
+    dens/sum(dens)
+}
+```
+
+```{r fig-wind-bayes, fig.height = 3.2}
+wind.ll <- data.frame(name = "Wind Project Location", lon = -116.32, lat = 51.69)
+wind.xy <- as.numeric(st_coordinates(st_transform(st_as_sf(wind.ll, coords = c("lon","lat"), crs = 4326), crs.proj)))
+days.hit <- c(70, 150, 170)
+par(mfrow = c(1,3), mar = c(2,2,3,1))
+for(day in days.hit){
+    d <- find.origin(day, wind.xy, OU.proj, OU.fit, OU.pop.fit)
+    r <- setValues(raster(rast.trim), d)
+    plot(r, main = paste0("P(m1 | xyt) at wind site, day ", day),
+         col = hcl.colors(50,"YlOrRd",rev=TRUE), legend = FALSE)
+    plot(st_geometry(states.bg), add = TRUE, border = adjustcolor("grey30",0.5))
+    points(wind.xy[1], wind.xy[2], pch = 4, lwd = 2, col = "blue", cex = 1.3)
+}
+```
+
+The blue X marks the hypothetical site. If a bird is found there early in the year, the most likely reason is that it has it's winter activity center near the wind farm.  Later in the year, birds have begun or finished migrating, and we estimate where a bird might have been on January 1 to have ended up at the wind farm location on a few dayes of the year.  
+
+## 6. Multiple wind projects: probability of passing near each over the year, from a known start
+
+Now the reverse direction: given a bird started the year at a **known**
+location, what's the probability it passes near each of several wind
+projects, as a function of time? We use the conditional (known-$\mathbf
+x_0$) form of eq. 24 from Section 3, classify $\mathbf x_0$ against the
+winter GMM for its most likely winter cluster (`classify.gmm`), and
+marginalize over that cluster's $(p_s,b_1,b_2)$ using the fitted $A$
+column (`A.hat[,kw0]`) -- i.e. we no longer need $\eta^w$, since the
+cluster is now given by $\mathbf x_0$, not drawn from the population.
+
+The starting location (Boulder County, Colorado -- one of the three
+wintering counties highlighted in Shull-InReview.pdf Figure 3c) and the
+four wind project locations below are likewise approximate/illustrative
+coordinates for real western-US wind energy areas, not from a turbine
+database.
+
+```{r wind-forward-setup}
+start.ll <- data.frame(lon = -105.35, lat = 40.09)   ## Boulder County, CO (approx. centroid)
+x0 <- as.numeric(st_coordinates(st_transform(st_as_sf(start.ll, coords = c("lon","lat"), crs = 4326), crs.proj)))
+kw0 <- classify.gmm(OU.pop.fit$gmm.winter.loc, matrix(x0,1,2))$classification   ## a location: classify against the location mixture
+cat("x0's MAP winter cluster:", kw0, "\n")
+mu.w0 <- gmm.winter$parameters$mean[,kw0]; Sigma.w0 <- gmm.winter$parameters$variance$sigma[,,kw0]
+
+wind.projects <- data.frame(
+    name = c("Chokecherry & Sierra Madre (WY)", "Top of the World (WY)", "Spring Canyon (CO)", "Milford Wind Corridor (UT)"),
+    lon  = c(-106.50, -106.32, -104.30, -113.00),
+    lat  = c( 41.68,   41.75,   40.60,   38.55))
+wind.xy.all <- st_coordinates(st_transform(st_as_sf(wind.projects, coords = c("lon","lat"), crs = 4326), crs.proj))
+
+## forward (known-x0) mixture density on the raster grid at time t
+fwd.raster <- function(t){
+    dens <- numeric(nrow(grid.xy))
+    for(r in which(A.hat[,kw0] > 1e-6)){
+        mu.s <- gmm.summer$parameters$mean[,idx.rc$ks[r]]; Sigma.s <- gmm.summer$parameters$variance$sigma[,,idx.rc$ks[r]]
+        b1 <- b1.vec[idx.rc$ib1[r]]; b2 <- b2.vec[idx.rc$ib2[r]]
+        dt <- ou.eq24.dist(t, b1, b2, theta.w[kw0], sigma.w[kw0], mu.w0, Sigma.w0, mu.s, Sigma.s, delta.w = OU.pop.fit$delta.w, x0 = x0)
+        dens <- dens + A.hat[r,kw0]*dmvnorm2(grid.xy, dt$mean[1,], dt$cov[,,1])
+    }
+    dens[OU.proj$idx.oob] <- 0
+    dens/sum(dens)
+}
+
+## "near" a wind project = raster cells within this radius of it (one
+##  raster cell here is ~144 x 125 km, so this is a coarse, same-order-of-
+##  magnitude notion of "near", not turbine-strike precision)
+near.radius <- 150000
+cell.dist <- function(xy.site) sqrt((grid.xy[,1]-xy.site[1])^2 + (grid.xy[,2]-xy.site[2])^2)
+near.idx <- lapply(seq_len(nrow(wind.xy.all)), function(j) which(cell.dist(wind.xy.all[j,]) < near.radius))
+
+t.seq <- seq(1, 365, by = 14)
+prob.near <- sapply(t.seq, function(t){
+    d <- fwd.raster(t)
+    sapply(near.idx, function(idx) sum(d[idx]))
+})
+rownames(prob.near) <- wind.projects$name
+```
+
+```{r fig-wind-forward, fig.width = 7, fig.height = 4.5}
+matplot(t.seq, t(prob.near), type = "l", lty = 1, lwd = 2, col = seq_len(nrow(prob.near)),
+        xlab = "Day of year", ylab = "P(within ~150 km of project)",
+        main = "Probability of passing near each wind project, from Boulder Co., CO")
+legend("topright", legend = wind.projects$name, col = seq_len(nrow(prob.near)), lwd = 2, bty = "n", cex = 0.8)
+```
+
+## 7. Spatial distribution over the year, from a known starting location
+
+Finally, the full spatial distribution (not just near-project
+probabilities) for the same known start, at roughly monthly intervals,
+using `fwd.raster` from Section 6:
+
+```{r fig-monthly, fig.width = 9, fig.height = 5}
+months.t <- round(seq(1, 365, length.out = 12))
+par(mfrow = c(3,4), mar = c(1.5,1.5,2.5,1))
+for(t in months.t){
+    r <- setValues(raster(rast.trim), fwd.raster(t))
+    plot(r, main = paste0("day ", t), col = hcl.colors(50,"YlOrRd",rev=TRUE), legend = FALSE)
+    plot(st_geometry(states.bg), add = TRUE, border = adjustcolor("grey30",0.5))
+    points(x0[1], x0[2], pch = 4, lwd = 2, col = "blue", cex = 1)
+    points(wind.xy.all[,1], wind.xy.all[,2], pch = 17, col = "darkgreen", cex = 0.8)
+}
+```
+
+The blue X is the known Jan 1 starting location; green triangles are the
+four wind projects from Section 6. 

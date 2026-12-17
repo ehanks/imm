@@ -1,0 +1,41 @@
+# ---- R build and session artifacts ----------------------------------------
+.Rhistory
+.RData
+.Rapp.history
+.Rproj.user/
+*.Rproj
+*.tar.gz
+*.Rcheck/
+src/*.o
+src/*.so
+src/*.dll
+
+# ---- editor / OS ----------------------------------------------------------
+*~
+.DS_Store
+# Emacs autosave (#file#) and lock (.#file) files
+\#*\#
+.\#*
+# RStudio / VS Code
+.Rproj.user/
+.vscode/
+
+# ---- vignettes: sources tracked, built products are not --------------------
+# The vignettes are deliberately NOT distributed through this repository.  The
+# knitted HTML is 0.2-2 MB per vignette per build, and curlew-vignette-data
+# .Rdata is 3.3 MB that is rewritten from scratch every time it is rebuilt, so
+# tracking them would add several MB to the history on every reknit and never
+# remove it.
+#
+# What this means: a fresh clone builds a package with NO vignettes.  That is
+# intended.  Nothing is deleted from your working copy -- the files below stay
+# on disk and `R CMD build` here still produces them; they are only untracked.
+# To rebuild from a clean clone you need the analysis data, then
+# `Rscript vignettes/precompile.R`, which also regenerates the .asis stubs.
+vignettes/*.html
+vignettes/*.html.asis
+vignettes/*.Rdata
+vignettes/figure/
+# a copy of the analysis repo's plotting helpers, dropped here by
+# curlew-vignette-data.R so the vignette can be knitted standalone
+vignettes/curlew-plotting.R
