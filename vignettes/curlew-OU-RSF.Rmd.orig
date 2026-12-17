@@ -1,5 +1,5 @@
 ---
-title: "OU-RSF on long-billed curlews"
+title: "Integrated Movement Modeling of long-billed curlews using the OU-RSF model"
 output: rmarkdown::html_vignette
 vignette: >
   %\VignetteIndexEntry{OU-RSF on long-billed curlews}
@@ -24,16 +24,16 @@ settings (i.e. dimensions of objects) are smaller as well. It is a demonstration
 it produces are not the reported results and should not be quoted. 
 
 
-## What you need
+## Data input
 
-Three files, all in the same folder:
+To run this vignette, place the following three files all in the same folder:
 
 * `curlew-OU-RSF.Rmd` --- this document
 * `curlew-vignette-data.Rdata` --- every input the code below reads
 * `curlew-plotting.R` --- `cell.mapper()`, which shades a value per grid cell
   on a map
 
-and the `imm` package together with `raster`, `sf`, `terra`, `mclust` and
+You also need the `imm` package together with `raster`, `sf`, `terra`, `mclust` and
 `torch`. Nothing is downloaded and no paths are configured: the vignette
 assumes only that it is being knitted from its own folder.
 
@@ -59,14 +59,7 @@ str(curlew.meta[c("n.bird.years", "n.bird.years.full", "grid.m", "imm.version")]
 | `CRS.AEA`, `DOMAIN.LONLAT`, `LC.CLASSES` | the projection, study domain and class order |
 | `curlew.meta` | what was built, when, and from what |
 
-The one substitution worth knowing about is `lc.grid`. The analysis passes
-`imm.joint.inf.prep()` a 1 km landcover raster and lets `imm` aggregate it;
-that raster is 176 MB, so it is aggregated here instead and the resulting
-matrix --- which is exactly what `imm` would have computed --- is bundled in
-its place. `imm.joint.inf.prep()` accepts either.
-
-The rest of this section is just a look at each of those, so that nothing
-below is operating on data you have not seen.
+The rest of this section plots each of these data objects.
 
 ### The telemetry
 
@@ -83,7 +76,7 @@ for (a in ani.list)
     lines(a$x.imp, a$y.imp, col = adjustcolor("firebrick", 0.22), lwd = 0.7)
 ```
 
-### The eBird surfaces
+### eBird relative abundance over time
 
 52 weekly layers of relative abundance on a 9 km lon/lat grid, shown here at
 the week nearest the first of each month. The colour scale is **fixed across
@@ -107,12 +100,9 @@ for (m in 1:12) {
 }
 ```
 
-### The landcover
+### Landcover rasters
 
-`lc.grid` is already on the 50 km model grid, so it needs a grid to be drawn
-on --- and `grid.check`, which records the geometry it was built for, is
-exactly that grid. Rebuilding the template from it here is also a first check
-that the two agree.
+`lc.grid` is WorldCover data on the 50 km model grid.
 
 ```{r bundle-landcover, fig.width = 11, fig.height = 6}
 lc.template <- raster(extent(grid.check$extent), nrows = grid.check$dim[1],
@@ -132,9 +122,9 @@ c(cells = nrow(lc.grid), with.landcover = sum(complete.cases(lc.grid)),
   rowsum.range = round(range(rowSums(lc.grid), na.rm = TRUE), 6))
 ```
 
-### The boundary
+### Spatial boundary polygon
 
-`imm.combine()` clips the model grid to this polygon, which is what keeps
+`imm.combine()` below will clip the model grid to this polygon, which is what keeps
 grid cells out at sea from being treated as available habitat.
 
 ```{r bundle-boundary, fig.width = 7, fig.height = 7}
@@ -145,16 +135,13 @@ plot(st_geometry(boundary), col = adjustcolor("steelblue", 0.22),
 plot(st_geometry(bg), add = TRUE, border = adjustcolor("grey40", 0.5), lwd = 0.5)
 ```
 
-## 1. Putting the telemetry and eBird on one grid
+## 1. imm.combine: merging the telemetry and eBird data
 
-`imm.combine()` projects both onto a single grid. `GRID.M` is its resolution,
-in metres, and it is the one setting `lc.grid` is tied to: a mismatch between
-the two would silently pair landcover with the wrong cells, which is the one
-error here that would produce plausible and wrong answers. So it is checked
-rather than assumed.
+`imm.combine()` projects both data sources onto a shared UTM projection. `GRID.M` is the resulting raster resolution,
+in meters.  Note that lc.grid needs also to be on the same raster grid.
 
 ```{r data, message = FALSE, warning = FALSE}
-GRID.M <- 50000      # metres; the grid lc.grid was aggregated onto
+GRID.M <- 50000      # meters; the grid lc.grid was aggregated onto
 
 cc <- imm.combine(ani.list, ebird.ll, utm.rast.res = GRID.M,
                   latlon.range = unname(DOMAIN.LONLAT[c("xmin","xmax","ymin","ymax")]),
@@ -181,7 +168,7 @@ to.model  <- function(lon, lat)
     terra::project(cbind(lon, lat), from = "EPSG:4326", to = CRS.AEA)
 ```
 
-## 2. Step 1 --- a time-varying OU model per bird-year
+## 2. imm.fit.move: fitting a time-varying OU model to each bird-year independently
 
 Each bird-year gets its own Ornstein-Uhlenbeck process with three attractive
 points (two winter, one summer) and two switch times. The migration windows
@@ -197,11 +184,8 @@ cc <- imm.fit.move(cc, move.model = "OU-RSF",
                    fall.mig.window   = c(140, 300))
 ```
 
-The fitted attractive points and migration timings are the raw material for
-everything downstream. Winter and summer points at nearly the same longitude
-are the signature of the strongly meridional migration this species is known
-for --- and the reason the connectivity question of Section 9 is worth asking
-at all.
+The fitted attractive points and migration timings are now treated as fixed and used for
+everything downstream. 
 
 ```{r step1-plots, fig.width = 10, fig.height = 5}
 ou0 <- lapply(cc$ani.list, `[[`, "OU.fit")
@@ -224,8 +208,8 @@ plot(b1a, b2a, pch = 16, col = adjustcolor("black", 0.45),
      main = "Fitted migration timing")
 ```
 
-Six individual bird-years, each with its own track and its own three
-attractive points --- the quantity Step 1 estimates:
+To illustrate the fitted model, here are six individual bird-years, each with its own track and its own three
+attractive points, as estimated by imm.fit.move:
 
 ```{r step1-examples, fig.width = 10, fig.height = 6.5}
 par(mfrow = c(2, 3), mar = c(1, 1, 2.2, 1))
@@ -240,14 +224,11 @@ for (i in round(seq(1, nrow(m1), length.out = 6))) {
 }
 ```
 
-## 3. Step 2 --- subpopulations
+## 3. imm.fit.pop: Estimating spatial winter and summer subpopulation structure
 
-Gaussian mixtures are fitted to the eBird surfaces nearest 1 January and
-1 July, and each bird-year's fitted attractive points are classified against
-them. `G.MAX` caps the number of components per season. `min.var` floors the
-attractor covariance at half a grid cell: a component tighter than the grid
-cannot be resolved, and without the floor it collapses to a point mass that no
-bird is ever assigned to.
+In the OU-RSF model, we assume a Gaussian mixture model for winter and summer attractive points.  We fit these models to the eBird relative abundance surfaces nearest 1 January and
+1 July, and each bird-year's fitted attractive points are classified into one of these winter and summer components.  `G.MAX` caps the number of components per season. `min.var` floors the
+attractor covariance at half a grid cell.
 
 > **Choice:** the maximum number of mixture components per season, `G.MAX`.
 >
@@ -259,7 +240,7 @@ bird is ever assigned to.
 
 > **Choice:** the lower bound on the covariance of the spatial mixture components, `min.var`.
 >
-> **Suggestion:**  Choose (GRID.M/2)^2 to make it so each mixture component is larger than one grid cell, or set as larger to keep small mixture components from appearing.
+> **Suggestion:**  Choose (GRID.M/2)^2 to make it so each mixture component is larger than one grid cell, to keep mixture components from becoming singular.
 
 > **Choice:** which eBird days define the winter and summer surfaces the mixtures are fitted to, `jan1.date` and `jul1.date`.
 >
@@ -272,17 +253,9 @@ cc <- imm.fit.pop(cc, move.model = "OU-RSF", G.max = G.MAX,
                   model.names = "EEV", min.var = (GRID.M/2)^2,
                   jan1.date = "2019-01-01", jul1.date = "2019-07-01")
 pf <- cc$OU.pop.fit
-c(winter.G = pf$gmm.winter$G, summer.G = pf$gmm.summer$G,
-  delta.w = round(pf$delta.w, 3), rho.w = round(pf$rho.w, 3))
 ```
 
-`rho.w` is worth printing because it is the one Step 2 output that fails
-quietly rather than loudly. It is estimated by regressing each bird's second
-winter attractor on its first, as deviations from its component mean; when it
-collapses toward zero, $\delta_w = -\log\rho_w$ blows up, the model is told
-that winter site fidelity does not exist, and nothing downstream complains.
-Every projection in Sections 7--9 is conditional on it.
-
+Plots of the resulting winter and summer GMMs are as follows:
 ```{r step2-plots, fig.width = 10, fig.height = 5}
 par(mfrow = c(1, 2), mar = c(1, 1, 3, 3))
 map.cells(predict(pf$gmm.winter, newdata = grid.xy),
@@ -296,9 +269,7 @@ map.cells(predict(pf$gmm.summer, newdata = grid.xy),
 Those surfaces are the mixtures as densities. What the rest of the model
 actually uses is each component's **mean and covariance**, so it is worth
 seeing them as such: the 50, 80 and 99% probability contours of each
-component, with the bird-years assigned to it in the same colour. A component
-that is much wider than the spacing between components is one the model will
-not be able to tell apart from its neighbour later.
+component, with the bird-years assigned to it in the same colour. 
 
 ```{r step2-quantiles, fig.width = 11, fig.height = 5.8}
 ## probability contour of a bivariate normal, as a closed polygon
@@ -351,24 +322,17 @@ legend("bottomleft", paste("winter", seq_len(max(cw))), col = cols,
        pch = 16, bty = "n", cex = 0.9)
 ```
 
-## 4. Step 3 --- the availability tensor
+## imm.project.movement: Precomputing each subpopulation's movement
 
-Where each subpopulation could be in each week under movement alone. This
-involves no unknown parameters, so it is computed once and reused by every
-Step 4 fit --- which is what makes gradient-based fitting practical here.
-It is also what every projection later in this vignette is built on, which is
-why they need no refitting.
+Given the fitted winter and summer GMMs, we assume that the population of curlew is composed of a large number of subpopulations, each defined by a winter mixture component, summer mixture component, and spring and fall migration times.  Given this we assume that each mixture component's movement parameters are the average of the estimated movement parameters from all bird-years that share the same winter component (except for the attractive points, which still vary by individual).  We then can pre-compute where each subpopulation could be in each week under the switching OU movement model. This precomputation makes the full joint inference much more computationally efficient.
 
-Since `imm` 1.11 the tensor is held as a low-rank factorization whose rank is
-bounded by the number of **subpopulations**,
+There will be a total of 
 
 $$K = G_w \times G_s \times n_{b_1} \times n_{b_2},$$
 
-not by the number of grid cells, so it is $K$ and not the raster that sets
-the size of every matrix in the inner loop. `N.B1` and `N.B2` set the grid of
-spring and fall migration timings that each bird-year's fitted `b1` and `b2`
-are snapped to, and so two of the four factors in $K$. `lowrank.tol` sets the
-accuracy of the factorization.
+subpopulations, where `G_w` and `G_s` are the number of winter and summer components, and `N.B1` and `N.B2` are the number of spring and fall migration timings that each bird-year's fitted `b1` and `b2`
+are snapped to. `lowrank.tol` sets the
+accuracy of a low-rank factorization used to decrease the memory requirement of storing the large tensor comprised of gridded densities at every grid cell, every week of the year, for each of the `K` subpopulations.
 
 > **Choice:** how finely to grid the migration timings, `N.B1` and `N.B2`.
 >
@@ -376,7 +340,8 @@ accuracy of the factorization.
 
 > **Choice:** the accuracy of the low-rank factorization, `lowrank.tol`.
 >
-> **Suggestion:**  Fine to keep at default.
+> **Suggestion:**  Since `imm` 1.11 the tensor is held as a low-rank factorization whose rank is bounded by the number of **subpopulations**.  Keeping this at 1e-5 has been fine for datasets so far.
+
 
 ```{r step3}
 N.B1 <- 4L; N.B2 <- 4L     # grid of spring and fall migration timings
@@ -395,12 +360,10 @@ OU.proj <- imm.project.movement(cc, move.model = "OU-RSF",
                                 lowrank.tol = 1e-5)
 ```
 
-### What one subpopulation looks like
+### Visualizing subpopulation dynamics under the OU model
 
-The tensor is a mixture of $K$ of these: one subpopulation, as a single
-Gaussian whose mean and covariance move through the year. Nothing is fitted
-here --- this is `ou.eq24.dist()` evaluated directly, for the combination of
-(winter component, summer component, $b_1$, $b_2$) that the figure names.
+Illustration of one subpopulation's dynamics over time.  imm.project.movement computes a mixture of $K$ of these: one subpopulation, as a single
+Gaussian whose mean and covariance move through the year. 
 
 ```{r subpop-migration, fig.width = 11, fig.height = 3.6}
 ri <- ou.row.index(pf$gmm.summer$G, N.B1, N.B2)$table
@@ -425,9 +388,9 @@ for (d in c(15, 100, 160, 220)) {
 
 ### Landcover and the spline basis
 
-Landcover on the model grid, plus the cyclic spline basis for $\beta_j(t)$.
-`N.BASIS` is how many basis functions each $\beta_j(t)$ gets. Shrubs are the
-reference class, so every coefficient below is selection *relative to
+We consider an RSF based approach where we will treat the output above from the OU model as an availability distribution, and reweight it based on a resource selection function (RSF).  Below we show landcover on the model grid, plus the cyclic spline basis for $\beta_j(t)$.
+`N.BASIS` is how many basis functions each $\beta_j(t)$ gets. Shrubs were chosen as the
+reference class, so every coefficient estimated below is selection *relative to
 shrubland*.
 
 > **Choice:** how many cyclic basis functions each $\beta_j(t)$ gets, `N.BASIS`.
@@ -468,15 +431,14 @@ matplot(1:365, cyclic.basis.predict(prep$basis, 1:365), type = "l", lty = 1,
         main = sprintf("Cyclic spline basis (n.basis = %d)", N.BASIS))
 ```
 
-## 5. Step 4 --- the joint fit
+## 5. OU.RSF.joint.mle: optimization of the joint model for telemetry and eBird relative abundance.
 
+We now fit the joint model described in our paper.  We have found that migratory connectivity is not estimated well unless the eBird likelihood is downweighted to account for the spatial and temporal correlation in the data.  Below   
 `EBIRD.DF` is the composite-likelihood weight $c$ on the eBird term and
-`DEV` is the torch device. First with selection switched off, which is the
-pure OU model and the baseline the RSF is judged against.
+`DEV` is the torch device.
 
-> **Choice:** the composite-likelihood weight $c$ on the eBird term, `EBIRD.DF`.
->
-> **Suggestion:** Choose as illustrated below to find the largest "c" that doesn't result in a large decrease in held-out log-likelihood.
+We first fit the model with selection switched off (fit.rsf=FALSE), which is the
+pure OU model and the baseline the RSF is judged against.  This fit will allow us to estimate the composite-likelihood weight $c$ that is appropriate for this dataset.
 
 > **Choice:** the torch device, `DEV`.
 >
@@ -500,14 +462,18 @@ fit0 <- OU.RSF.joint.mle(prep, OU.proj, pf, fit.rsf = FALSE,
 At $c = 1$ the $52 \times 3{,}600$ eBird values are counted as independent
 observations and outweigh the telemetry by three orders of magnitude --- and
 since eBird carries no information about which wintering birds become which
-breeding birds, the mixture weights $A$ are then set by data that cannot speak
-to the question.
+breeding birds, the fitted model can be driven solely by the eBird data and thus ignore the connectivity information that is only present in the telemetry data.  We let $c$ (also called EBIRD.DF in the code) be a constant that will scale the effective sample size of the likelihood of the spatio-temporal eBird data.  We chose $c=10^{-3}$ for this data using methods described in the main manuscript.
 
+Given that $c$, we then use cross-validation to choose tuning parameters that control how much 
 It interacts with the penalty, which is **not** scaled by $c$. What the
 selection coefficients respond to is the ratio $\lambda/c$, so a penalty
 cross-validated at one $c$ is not the right penalty at another. For the same
 reason `ebird.df` must be passed to `OU.RSF.cv`; without it every grid point
 is fitted at 1.
+
+> **Choice:** the composite-likelihood weight $c$ on the eBird term, `EBIRD.DF`.
+>
+> **Suggestion:** Choose as described in the full manuscript using the residuals of the no-selection fit.
 
 > **Choice:** the penalty grid `lambda.s.grid` / `lambda.r.grid`, and the number of cross-validation folds `n.folds`.
 >
@@ -555,16 +521,14 @@ c(rss.selection = round(fit$rss, 4), rss.none = round(fit0$rss, 4),
   ll.telemetry = round(fit$ll.telem, 1))
 ```
 
-## 6. The fit
+## Plotting results
 
-Four weeks spanning the year: midwinter, spring passage, breeding, fall
-passage.
-
-```{r wks}
-wks <- vapply(c(15, 100, 160, 220), function(d) which.min(abs(t.vec - d)), 1L)
-```
 
 ### Selection coefficients through the year
+
+We do not include confidence intervals here, as they are the most computationally expensive part of the analysis.  Code to make confidence intervals is at the end of the vignette.
+
+The plot below shows the time-varying RSFs estimated from the joint fit.
 
 ```{r beta, fig.width = 9, fig.height = 5}
 cols <- hcl.colors(length(prep$L.names), "Dark 3")
@@ -584,6 +548,7 @@ each week so the colour scale shows contrast rather than level.
 
 ```{r rsf-surface, fig.width = 11, fig.height = 3.6}
 par(mfrow = c(1, 4), mar = c(1, 1, 3, 3.5))
+wks <- vapply(c(15, 100, 160, 220), function(d) which.min(abs(t.vec - d)), 1L)
 for (iw in wks) {
     lr <- drop(prep$L %*% fit$beta.hat[iw, ])
     lr <- lr - median(lr[prep$idx.valid])
@@ -595,7 +560,7 @@ for (iw in wks) {
 
 ### Observed against fitted, with and without selection
 
-The middle row is pure movement; the bottom row is the same thing reweighted
+The middle row is the fitted OU model without selection; the bottom row is the same thing reweighted
 by the RSF. Columns share a colour scale.
 
 ```{r fitted, fig.width = 11, fig.height = 7.5}
@@ -615,7 +580,7 @@ for (k in seq_along(wks))
               prep$idx.valid, zlim = zl[[k]], trans = "sqrt")
 ```
 
-### Where the population sits in the mixture
+### Illustrating the fitted model
 
 `A.hat` has one weight per subpopulation: its columns are winter components
 and its rows run over (summer component, $b_1$, $b_2$) with the summer
@@ -626,12 +591,10 @@ $a_{r,k_w}\,\eta^w_{k_w}$, **not** `A.hat / sum(A.hat)`.
 
 The three panels are the three things a subpopulation is made of. In (a) and
 (b) the other season's attractive point is drawn in grey and joined to its
-own, so the connectivity between the two mixtures is visible here rather than
-needing a figure of its own: a reader can follow where the birds in one
-component spend the other half of the year. The bars below give each
+own, so the connectivity between the two mixtures is visible here. The bars below give each
 component's share of the population --- read differently for the two seasons,
 and necessarily so: a winter component's share is $\eta^w$ directly, while a
-summer component's is reached through $A$, by summing the rows carrying that
+summer component's is reached through the estimated values in $A$, by summing the rows carrying that
 summer label.
 
 ```{r weights, fig.width = 13, fig.height = 7.4}
@@ -708,20 +671,11 @@ draw.share(share.s, cols.s, "summer component")
 layout(1)
 ```
 
-## 7. Where did a bird seen here spend the winter?
+## 7. Backward projections in time
 
-A curlew is recorded at a survey, a wind project, or any other site of
+A curlew is recorded at a other site of
 interest, on a known day. `OU.RSF.backcast()` returns the posterior
 distribution of that bird's winter attractor $\mathbf m_1$.
-
-The population surface mixes over subpopulations but never carries
-$\mathbf m_1$ as a quantity with its own posterior, so this is Bayes' rule on
-the movement model itself: the posterior over subpopulations given the
-sighting, the linear-Gaussian update of each component's winter prior against
-it, and the mixture of those updates on the grid. Because $\mathbf m_1$ is
-the January attractor, what is plotted below is the **use** surface ---
-reweighted by the fitted selection in week 1, winter --- rather than the
-availability surface the movement model alone gives.
 
 
 ```{r backcast}
@@ -752,38 +706,8 @@ exactly the same information about where the bird wintered, and the posterior
 only starts to move once the day is late enough for some components to have
 departed and others not.
 
-After that the answer does depend on when the bird is seen, and the posterior
-need not be centred on the sighting. It is supported only where the winter
-mixture places components, so a bird recorded away from the modelled wintering
-areas is attributed to the nearest ones the mixture can express. That is a
-property of the mixture, not a failure --- and it is worth remembering that a
-narrow posterior is not by itself evidence that the site is well covered.
 
-`b1.vec` above says where that threshold falls for this fit:
-
-```{r backcast-threshold}
-c(earliest.spring.departure.on.grid = round(min(b1.vec), 1),
-  days.shown = paste(BACKCAST.DAYS, collapse = ", "))
-```
-
-Where the posterior mass sits, in lon/lat, and how much of it the winter
-components account for:
-
-```{r backcast-summary}
-## the mean of a surface over the grid, back in lon/lat
-centroid.lonlat <- function(s)
-    drop(terra::project(cbind(sum(grid.xy[, 1] * s), sum(grid.xy[, 2] * s)),
-                        from = CRS.AEA, to = "EPSG:4326"))
-ctr <- t(apply(bc$used, 1, centroid.lonlat))
-
-data.frame(day = BACKCAST.DAYS,
-           lon = round(ctr[, 1], 1), lat = round(ctr[, 2], 1),
-           top.winter.component =
-               apply(bc$post.k, 3, function(p) which.max(colSums(p))),
-           its.share = round(apply(bc$post.k, 3, function(p) max(colSums(p))), 3))
-```
-
-## 8. Where do birds that winter here go?
+## Forward projections in time
 
 The reverse direction conditions on a known January location rather than
 marginalising over it. `OU.RSF.forecast()` does this for one or more starting
@@ -792,7 +716,7 @@ own posterior rather than hard-classified, so a start between two components
 contributes to both, and several starts are mixed with whatever weights are
 supplied.
 
-A starting *region* rather than a point is the useful case: every in-bounds
+A starting *region* rather than a point is a useful case: every in-bounds
 cell inside it is a possible start, weighted by how much of the wintering
 population eBird puts there in week 1. `imm.region.cells()` turns a region ---
 a lon/lat box here, an `sf` polygon in the next section --- into the cell
@@ -826,20 +750,8 @@ for (i in seq_along(FORECAST.DAYS)) {
 }
 ```
 
-How much of the projected population is back inside the wintering polygon,
-week by week --- the annual cycle as a single number:
 
-```{r forecast-cycle, fig.width = 8, fig.height = 4.2}
-inside <- rowSums(fc.box$used[, box.cells, drop = FALSE])
-par(mar = c(4.2, 4.6, 2.8, 1))
-plot(FORECAST.DAYS, inside, type = "b", pch = 16, lwd = 2, col = "firebrick",
-     ylim = c(0, 1), xlab = "Day of year",
-     ylab = "share inside the wintering polygon",
-     main = "Birds wintering in the Imperial Valley, through the year")
-abline(h = 0, col = grey(0.7), lty = 3)
-```
-
-## 9. Migratory connectivity
+## Migratory connectivity
 
 Applying the forecast to several wintering regions at once gives a
 connectivity matrix: rows are wintering regions, columns breeding regions,
@@ -851,7 +763,7 @@ The regions here are **states**, taken straight from `states.sf`, because
 they are what a reader recognises and what a management question is usually
 phrased in. Any `sf` polygon works the same way.
 
-```{r connectivity-regions}
+```{r connectivity}
 state.poly <- function(...) {
     nm <- c(...)
     setNames(lapply(nm, function(s) st_geometry(states.sf)[states.sf$state == s]), nm)
@@ -868,26 +780,6 @@ breed.cells  <- imm.region.cells(rast.template, breed.regions,
 ## start locations below) and the breeding week for the breeding ones.
 ## Asking for January abundance in Montana would just return zero.
 BREED.DAY <- 150                                   # mid-breeding
-obs.b <- prep$obs[which.min(abs(t.vec - BREED.DAY)), ]
-obs.b[is.na(obs.b)] <- 0
-data.frame(region = c(names(winter.cells), names(breed.cells)),
-           season = rep(c("winter", "breeding"),
-                        c(length(winter.cells), length(breed.cells))),
-           cells  = c(lengths(winter.cells), lengths(breed.cells)),
-           pct.eBird.in.season = round(100 * c(
-               vapply(winter.cells, function(ci) sum(obs.w[ci]), numeric(1)),
-               vapply(breed.cells,  function(ci) sum(obs.b[ci]), numeric(1))), 1))
-```
-
-A connectivity matrix is only informative at a scale the fitted mixtures can
-resolve. A component here is a few hundred kilometres across, and two regions
-whose centres are closer than about two component widths cannot be told apart
-however the boundaries are drawn --- the model will return the same answer
-for both, correctly. Nevada, Utah and Idaho are close to that limit, so any
-difference between those three columns should be read with that in mind
-rather than as resolved structure.
-
-```{r connectivity}
 cn <- OU.RSF.connectivity(prep, OU.proj, pf, fit,
                           winter.cells, breed.cells,
                           day = BREED.DAY, weights = obs.w)
@@ -895,20 +787,6 @@ round(cbind(cn$connectivity, elsewhere = cn$elsewhere,
             eff.regions = cn$breadth), 3)
 ```
 
-`elsewhere` is everything outside the four named states; `eff.regions` is the
-effective number of breeding states used --- $\exp$ of the entropy of the row
-renormalised over the named ones, so 1 means a single state and 4 an even
-spread. The four were chosen as the states eBird puts most of the breeding
-population in, which is why the table above is worth looking at first: a state
-holding almost no birds would give a column of near-zeros and tell you
-nothing.
-
-`elsewhere` is large, and that is the honest consequence of a coarse mixture
-rather than a bug. With `G.max = 3` the components are broad, so a projected
-wintering population spreads well beyond any four states one might name, and
-the rows flatten. Connectivity is the quantity a reduced run damages most ---
-it needs enough components to separate the wintering regions in the first
-place --- so the shape of this table is worth more here than its entries.
 
 The transpose question, each breeding state's birds split over the wintering
 states, weighting each wintering state by its share of the January
@@ -948,49 +826,15 @@ for (i in seq_along(winter.cells)) {
 }
 ```
 
-The telemetry answers the same question directly, for the bird-years whose
-fitted attractors both fall inside a named state --- a check the fit never
-used in this form. It is a small sample once it is split three ways, so it is
-a sanity check rather than a validation, and the two should not be expected
-to match closely: a projection that mixes broad Gaussian components will
-spread a wintering region's birds over more breeding states than the
-telemetry does, so flatter rows above than below is the shape to expect.
-
-```{r connectivity-telemetry}
-in.region <- function(xy, regions) {
-    pts <- st_as_sf(as.data.frame(xy), coords = 1:2, crs = st_crs(states.sf))
-    out <- rep(NA_character_, nrow(xy))
-    for (nm in names(regions)) {
-        hit <- lengths(st_intersects(pts, regions[[nm]])) > 0
-        out[hit & is.na(out)] <- nm
-    }
-    out
-}
-tel <- data.frame(winter = in.region(m1, winter.regions),
-                  breed  = in.region(m2, breed.regions))
-tel <- tel[!is.na(tel$winter) & !is.na(tel$breed), ]
-if (nrow(tel)) {
-    obs.tab <- table(factor(tel$winter, names(winter.cells)),
-                     factor(tel$breed,  names(breed.cells)))
-    cat(nrow(tel), "bird-years with both attractors inside a named state\n")
-    print(round(prop.table(obs.tab, 1), 3))
-} else cat("no bird-year has both attractors inside a named state\n")
-```
 
 ## 10. Confidence bands
 
 The curvature of the eBird likelihood is not a usable standard error here: it
 counts $52 \times 3{,}600$ strongly dependent values as independent
-observations, so it is narrow by a wide margin for no defensible reason. The
-intervals instead come from a **moving-block bootstrap over weeks**. Blocks of
-consecutive weeks are drawn with replacement until 52 weeks are accounted for,
-and a week drawn twice enters the eBird sum twice.
-
-Two details make this cheap and correct. Weeks are resampled as
-*multiplicities* through `week.weights` rather than by duplicating rows, so
-the availability factorization, the spline basis and the cell indexing are all
-untouched and a replicate costs one Step 4 fit rather than a rebuild. And
-blocking in time alone is enough to handle **both** dimensions of dependence:
+observations, so it is narrow by a wide margin for no defensible reason. Instead we propose 
+intervals from a **moving-block bootstrap over weeks**. Blocks of
+consecutive weeks are drawn with replacement until 52 weeks are accounted for.
+Blocking in time alone is enough to handle spatial dependence:
 a resampled week keeps its entire spatial field intact, so the week is the
 exchangeable unit and spatial correlation is never broken.
 
@@ -1073,9 +917,3 @@ data.frame(class = prep$L.names,
            row.names = NULL)
 ```
 
-## 11. The full analysis
-
-`curlew-OU-RSF.R` runs the reported fit, `curlew-bootstrap.R` the confidence
-bands and `curlew-connectivity.R` the connectivity table. The differences are
-all settings --- the number of bird-years, mixture components and timing grid
-points --- and there is no separate code path: the calls are the ones above.
