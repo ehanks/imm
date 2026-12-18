@@ -56,14 +56,14 @@ you try.
 
 ```r
 # install.packages("remotes")
-remotes::install_github("<your-github-username>/imm")
+remotes::install_github("ehanks/imm")
 ```
 
 or, pinned to a specific commit, which is what to do if you want a run to stay
 reproducible:
 
 ```r
-remotes::install_github("<your-github-username>/imm@<commit-sha>")
+remotes::install_github("ehanks/imm@<commit-sha>")
 ```
 
 ## The pipeline
