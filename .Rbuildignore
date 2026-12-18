@@ -1,5 +1,5 @@
 ^LICENSE\.md$
 ^cran-comments\.md$
-^vignettes/curlew-vignette-data\.Rdata$
+^vignettes/.*\.Rdata$
 ^vignettes/curlew-plotting\.R$
 ^attic$
