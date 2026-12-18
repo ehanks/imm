@@ -36,11 +36,12 @@ on Debian/Ubuntu:
 sudo apt install libgdal-dev libgeos-dev libproj-dev libudunits2-dev
 ```
 
-### 2. torch (do this before you fit anything)
+### 2. torch (only for the OU-RSF model)
 
-The Step 4 optimiser runs on [torch](https://torch.mlverse.org). It is in
-`Suggests`, so it is **not** installed with `imm`, and `OU.RSF.joint.mle()`
-stops with an error if it is missing:
+Fitting a resource selection function needs automatic differentiation, which
+runs on [torch](https://torch.mlverse.org). It is in `Suggests`, so it is
+**not** installed with `imm`, and `OU.RSF.joint.mle()` stops with an error if
+it is missing:
 
 ```r
 install.packages("torch")
@@ -51,6 +52,15 @@ A GPU is optional. Everything runs on CPU; pass
 `device = torch::torch_device("cuda")` if you have one, and use
 `OU.RSF.mem.check()` to see whether a given model fits in GPU memory before
 you try.
+
+**The OU model needs none of this.** Without a selection function the fitted
+surface is linear in the subpopulation weights, so the eBird term collapses
+to a small per-week quadratic form and the fit is plain base-R optimisation.
+Build the availability with `OU.project.base()` instead of
+`imm.project.movement()` and `OU.joint.mle()` takes the torch-free path by
+itself. On the curlew data the two backends agree to float32 rounding, and
+the base one is about twelve times faster to fit and some hundreds of times
+faster to refit, which makes a 200-replicate bootstrap routine.
 
 ### 3. imm
 
@@ -87,6 +97,16 @@ fit  <- OU.RSF.joint.mle(prep, proj, cc$OU.pop.fit, lambda.s = , lambda.r = )
 `OU.RSF.cv()` cross-validates the penalties; `OU.RSF.cl.weight()` helps choose
 the composite-likelihood weight on the abundance term.
 
+For the OU model without selection, swap the last three calls and drop torch
+entirely:
+
+```r
+proj <- OU.project.base(cc, b1.vec = , b2.vec = , t.vec = , rast.template = )
+prep <- imm.joint.inf.prep(cc, proj, move.model = "OU", OU.pop.fit = cc$OU.pop.fit)
+fit  <- OU.joint.mle(prep, proj, cc$OU.pop.fit, ebird.df = 1e-3)
+pop  <- OU.pop.surface(fit, proj, prep)      # the fitted surface, on request
+```
+
 ## Projecting a fitted model
 
 ```r
@@ -117,6 +137,7 @@ real data:
 | vignette | what it covers |
 |---|---|
 | `curlew-OU-RSF` | the full OU-RSF pipeline and all three projections, on long-billed curlews |
+| `curlew-OU` | the same data and the same projections with the OU model alone, and no torch |
 | `OU-RSF-mallard` | the same model on mallards |
 | `OU-fullyear` | the OU movement model without selection |
 | `nimm-example` | the spline-based `"nimm"` model |

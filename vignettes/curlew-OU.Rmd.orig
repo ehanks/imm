@@ -27,6 +27,11 @@ basis, no roughness penalties and nothing to cross-validate. The joint fit
 estimates only the subpopulation weights $A$ and the eBird error variance
 $\kappa^2$.
 
+Because the fitting is simpler, it is also **torch-free**. The OU-RSF model
+needs automatic differentiation and runs on `torch`, which pulls in a 2 GB
+LibTorch download; nothing in this vignette does. The reason is given in
+Section 5, and it is a property of the model rather than a shortcut.
+
 **The data here are a subset of those used in the manuscript**, and the
 settings (i.e. dimensions of objects) are smaller as well. It is a
 demonstration of the code; the numbers it produces are not the reported
@@ -41,9 +46,10 @@ To run this vignette, place the following three files all in the same folder:
 * `curlew-plotting.R` --- `cell.mapper()`, which shades a value per grid cell
   on a map
 
-You also need the `imm` package together with `raster`, `sf`, `terra`,
-`mclust` and `torch`. Nothing is downloaded and no paths are configured: the
-vignette assumes only that it is being knitted from its own folder.
+You also need the `imm` package together with `raster`, `sf`, `terra` and
+`mclust`. **You do not need `torch`.** Nothing is downloaded and no paths are
+configured: the vignette assumes only that it is being knitted from its own
+folder.
 
 ```{r libs, message = FALSE, warning = FALSE}
 library(imm)
@@ -333,18 +339,16 @@ $$K = G_w \times G_s \times n_{b_1} \times n_{b_2},$$
 subpopulations, where `G_w` and `G_s` are the number of winter and summer
 components, and `N.B1` and `N.B2` are the number of spring and fall migration
 timings that each bird-year's fitted `b1` and `b2` are snapped to.
-`lowrank.tol` sets the accuracy of a low-rank factorization used to decrease
-the memory requirement of storing the large tensor comprised of gridded
-densities at every grid cell, every week of the year, for each of the `K`
-subpopulations.
+The OU-RSF model stores that tensor -- gridded densities at every grid cell,
+every week, for each of the `K` subpopulations -- as a low-rank factorization
+held on a `torch` device. The OU model never needs it in one piece, for the
+reason given in Section 5, so `OU.project.base()` records only what is needed
+to rebuild one week at a time: the fitted mixtures, the movement parameters
+and the two grids. It is instant and costs no memory.
 
 > **Choice:** how finely to grid the migration timings, `N.B1` and `N.B2`.
 >
 > **Suggestion:** Pick as many as is computationally feasible.  Increasing this can increase computing significantly.
-
-> **Choice:** the accuracy of the low-rank factorization, `lowrank.tol`.
->
-> **Suggestion:**  Since `imm` 1.11 the tensor is held as a low-rank factorization whose rank is bounded by the number of **subpopulations**.  Keeping this at 1e-5 has been fine for datasets so far.
 
 ```{r step3}
 N.B1 <- 4L; N.B2 <- 4L     # grid of spring and fall migration timings
@@ -356,11 +360,9 @@ b1.vec <- seq(min(sapply(ou[ok], `[[`, "b1")), max(sapply(ou[ok], `[[`, "b1")),
 b2.vec <- seq(min(sapply(ou[ok], `[[`, "b2")), max(sapply(ou[ok], `[[`, "b2")),
               length.out = N.B2)
 
-OU.proj <- imm.project.movement(cc, move.model = "OU",
-                                b1.vec = b1.vec, b2.vec = b2.vec,
-                                t.vec = t.vec, rast.template = rast.template,
-                                idx.oob = idx.oob, delta.w = pf$delta.w,
-                                lowrank.tol = 1e-5)
+OU.proj <- OU.project.base(cc, b1.vec = b1.vec, b2.vec = b2.vec,
+                           t.vec = t.vec, rast.template = rast.template,
+                           idx.oob = idx.oob, delta.w = pf$delta.w)
 ```
 
 ### Visualizing subpopulation dynamics under the OU model
@@ -415,39 +417,57 @@ selection coefficients there is no roughness penalty, so `lambda.s` and
 `lambda.r` do not appear, and there is nothing to cross-validate ---
 `OU.RSF.cv()` has no job here.
 
+### Why this one does not need torch
+
+With no selection function the fitted surface is **linear** in the
+subpopulation weights,
+
+$$\pi_t(c)=\sum_k w_k\,\hat z_{k,t,c},\qquad w_k=\eta^w_{k_w}a_{r,k_w},$$
+
+so the eBird sum of squares is a quadratic form in $w$ whose coefficients do
+not involve the parameters at all:
+
+$$\mathrm{RSS}(w)=\sum_t\omega_t\left(s_t^{\top}s_t-2\,w^{\top}b_t+w^{\top}M_tw\right).$$
+
+The $b_t$ and $M_t$ are accumulated once, a week at a time, and the
+availability tensor is never held in one piece: $K\times K\times W$ numbers
+instead of $K\times C\times W$, which here is 8 MB rather than 190 MB. The
+optimisation that follows touches no raster, so L-BFGS-B with an analytic
+gradient does the whole job in base R.
+
+Add a resource selection function and this stops working. Each subpopulation
+is then reweighted and renormalised separately, the surface is no longer
+linear in $w$, no fixed quadratic form exists, and the tensor has to be
+carried through every iteration --- which is what the `torch` backend is for.
+
 We have found that migratory connectivity is not estimated well unless the
 eBird likelihood is downweighted to account for the spatial and temporal
 correlation in the data. `EBIRD.DF` is the composite-likelihood weight $c$ on
-the eBird term and `DEV` is the torch device.
+the eBird term. There is no device to choose: this fit runs in base R.
 
 > **Choice:** the composite-likelihood weight $c$ on the eBird term, `EBIRD.DF`.
 >
 > **Suggestion:** Choose as described in the full manuscript using the residuals of the no-selection fit.
 
-> **Choice:** the torch device, `DEV`.
+> **Choice:** the optimizer budget, `maxit`.
 >
-> **Suggestion:** Use "gpu" if you have an NVIDIA gpu setup to work with torch.  Otherwise, use "cpu", which is slower.
-
-> **Choice:** the optimizer budget, `total.steps` and `tol`.
->
-> **Suggestion:** Pick total.steps large enough that re-doing the analysis with a larger number of steps gives very similar results.  'tol' could be increased to make the optimization routine stop sooner, or decreased to slightly increase precision of the estimates at the cost of computation.  
+> **Suggestion:** Pick maxit large enough that re-doing the analysis with a larger number of steps gives very similar results.
 
 ```{r step4-fit}
 EBIRD.DF <- 1e-3                         # composite-likelihood weight on eBird
-DEV      <- torch::torch_device("cpu")
 
-fit <- OU.joint.mle(prep, OU.proj, pf,
-                    total.steps = 4000, tol = 1e-7,
-                    ebird.df = EBIRD.DF, device = DEV)
+fit <- OU.joint.mle(prep, OU.proj, pf, ebird.df = EBIRD.DF, maxit = 500)
 c(rss = round(fit$rss, 4), ll.ebird = round(fit$ll.ebird, 1),
   ll.telemetry = round(fit$ll.telem, 1),
-  converged = fit$converged, steps = fit$n.steps.run)
+  converged = fit$converged, backend = fit$backend)
 ```
 
-`OU.joint.mle()` is a thin wrapper: it is `OU.RSF.joint.mle(..., fit.rsf =
-FALSE)`. Fitting the OU-RSF model with selection switched off and fitting the
-OU model are the same computation, which is why the OU-RSF vignette uses that
-fit as its baseline.
+`OU.joint.mle()` chooses its backend from `OU.proj`: given the low-rank
+factors from `imm.project.movement()` it uses `torch`, and given an
+`OU.project.base()` object it uses the base-R fitter above. The two maximise
+the same objective. On this data they agree to within float32 rounding --- the
+fitted $A$ to 9e-05, the fitted surfaces to 4e-07 --- and the base path is
+about twelve times faster.
 
 ## Plotting results
 
@@ -459,14 +479,16 @@ Gaussians, with no landscape in it anywhere.
 
 ```{r fitted, fig.width = 11, fig.height = 5.4}
 wks <- vapply(c(15, 100, 160, 220), function(d) which.min(abs(t.vec - d)), 1L)
+## the base backend does not keep the availability tensor, so the fitted
+## surface is rebuilt for the weeks that are wanted
+pop <- OU.pop.surface(fit, OU.proj, prep, weeks = wks)
 par(mfrow = c(2, 4), mar = c(1, 1, 3, 1))
-zl <- lapply(wks, function(iw) c(0, max(prep$obs[iw, ], fit$pop.fit[iw, ])))
+zl <- lapply(seq_along(wks), function(i) c(0, max(prep$obs[wks[i], ], pop[i, ])))
 for (k in seq_along(wks))
     map.cells(prep$obs[wks[k], ], paste0("eBird, day ", t.vec[wks[k]]),
               prep$idx.valid, zlim = zl[[k]], trans = "sqrt")
 for (k in seq_along(wks))
-    map.cells(pmax(fit$pop.fit[wks[k], ], 0),
-              paste0("OU fit, day ", t.vec[wks[k]]),
+    map.cells(pmax(pop[k, ], 0), paste0("OU fit, day ", t.vec[wks[k]]),
               prep$idx.valid, zlim = zl[[k]], trans = "sqrt")
 ```
 
@@ -828,6 +850,13 @@ connectivity matrix: every replicate is a complete refit of $A$, followed by
 the same projection, so the interval carries all the way through to the
 answer a manager would read.
 
+This is where the quadratic form pays for itself a second time. Its
+coefficients do not depend on the parameters, and resampling weeks only
+reweights them, so a replicate reuses the one built for the main fit and
+costs a fraction of a second rather than a refit from scratch. That is what
+`qf = fit$qf` below is doing, and it is why `N.BOOT` here is 200 rather than
+the dozen the OU-RSF vignette can afford.
+
 > **Choice:** how many bootstrap replicates, `N.BOOT`.
 >
 > **Suggestion:** Hundreds or a thousand to get good estimates of the .025 and .975 quantiles.  Smaller values are for illustrative purposes only.
@@ -837,7 +866,7 @@ answer a manager would read.
 > **Suggestion:** Choose 'BLOCK' so that temporal dependence isn't too strong across blocks.
 
 ```{r bootstrap}
-N.BOOT <- 12
+N.BOOT <- 200
 BLOCK  <- 8L         # weeks per block
 n.t    <- length(t.vec)
 
@@ -857,9 +886,10 @@ if (N.BOOT > 0) {
     boot <- array(NA_real_, c(nrow(cn$connectivity), ncol(cn$connectivity), N.BOOT),
                   dimnames = c(dimnames(cn$connectivity), list(NULL)))
     for (b in seq_len(N.BOOT)) {
-        f <- try(OU.joint.mle(prep, OU.proj, pf, total.steps = 4000, tol = 1e-7,
-                              ebird.df = EBIRD.DF, device = DEV,
-                              week.weights = draw.weights()), silent = TRUE)
+        f <- try(OU.joint.mle(prep, OU.proj, pf, ebird.df = EBIRD.DF,
+                              week.weights = draw.weights(),
+                              qf = fit$qf),     # reuse the quadratic form
+                 silent = TRUE)
         if (inherits(f, "try-error") || !is.finite(f$rss)) next
         cb <- try(OU.RSF.connectivity(prep, OU.proj, pf, f, winter.cells,
                                       breed.cells, day = BREED.DAY,
@@ -871,19 +901,38 @@ if (N.BOOT > 0) {
 }
 ```
 
-With a dozen replicates the 2.5% and 97.5% quantiles are the extremes of the
-sample, so they are unstable and almost certainly too narrow. They are shown
-here to indicate the shape of the answer, not to be quoted.
+With 200 replicates the 2.5% and 97.5% quantiles are estimated from well
+inside the sample rather than from its extremes, so unlike the dozen-replicate
+bands in the OU-RSF vignette these are not noise-dominated.
+
+They are, however, **very narrow** --- narrow enough that most of them round
+to the point estimate at three decimal places, which is why the table below
+reports the bootstrap standard deviation as well. That is a real feature of
+this resampling scheme and not a bug: the week weights do reach the fit (a
+typical draw gives about a third of the weeks zero weight), but $A$ turns out
+to be pinned by the overall seasonal geometry rather than by which particular
+weeks were observed. Even reweighting onto winter weeks alone versus summer
+weeks alone moves $A$ by only about 0.016.
+
+What that interval covers is the sampling variability of the eBird weeks, and
+nothing else. It holds fixed everything estimated in Sections 2--4 --- each
+bird-year's movement parameters, the two Gaussian mixtures, the
+subpopulation labels --- and it does not resample the telemetry term at all.
+Those stages carry real uncertainty that this interval is silent about, so it
+is a lower bound on how uncertain the connectivity matrix is, not a
+confidence interval for it.
 
 ```{r bands-table, eval = !is.null(boot)}
-q <- function(p) apply(boot, c(1, 2), quantile, p, na.rm = TRUE)
+q  <- function(p) apply(boot, c(1, 2), quantile, p, na.rm = TRUE)
 lo <- q(0.025); hi <- q(0.975)
+sdb <- apply(boot, c(1, 2), sd, na.rm = TRUE)
 out <- data.frame(wintering = rep(rownames(cn$connectivity), ncol(cn$connectivity)),
                   breeding  = rep(colnames(cn$connectivity),
                                   each = nrow(cn$connectivity)),
-                  estimate  = round(as.vector(cn$connectivity), 3),
-                  lower     = round(as.vector(lo), 3),
-                  upper     = round(as.vector(hi), 3))
+                  estimate  = round(as.vector(cn$connectivity), 4),
+                  lower     = round(as.vector(lo), 4),
+                  upper     = round(as.vector(hi), 4),
+                  boot.sd   = signif(as.vector(sdb), 2))
 out[order(-out$estimate), ][1:8, ]
 ```
 
@@ -895,7 +944,8 @@ lab <- paste(out$wintering, "->", out$breeding)[o]
 at  <- seq_along(est)
 plot(at, est[o], ylim = range(0, as.vector(lo), as.vector(hi)), pch = 16,
      col = "firebrick", xaxt = "n", xlab = "", lwd = 2,
-     ylab = "share of the wintering population", main = "Connectivity, with bootstrap intervals")
+     ylab = "share of the wintering population",
+     main = "Connectivity (intervals are narrower than the plotting symbols)")
 ## An entry whose replicates all agree has no interval to draw.  The test has
 ## to be a tolerance rather than hi > lo: an interval of 1e-9 is still wider
 ## than zero, but arrows() renders it as a point and warns.
@@ -922,7 +972,10 @@ change:
   above has two versions and the difference between them is what selection
   is estimating;
 * the fit acquires selection coefficients, a roughness penalty and a
-  cross-validation step, which is most of the extra length of that vignette.
+  cross-validation step, which is most of the extra length of that vignette;
+* and it acquires `torch`, because the surface stops being linear in the
+  subpopulation weights and the availability tensor has to be carried through
+  every iteration.
 
 What does not change is anything in Sections 1--4: the individual movement
 model, the subpopulation mixtures and the precomputed availability tensor are

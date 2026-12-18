@@ -1036,7 +1036,9 @@ OU.joint.inf.prep=function(imm.combined,OU.pop.fit,OU.proj){
     rast.template=OU.proj$rast.template
     idx.oob=OU.proj$idx.oob
     t.vec=OU.proj$t.vec
-    if(is.null(OU.proj$U)) stop("OU.proj must be the low-rank availability from imm.project.movement()")
+    if(is.null(OU.proj$U)&&!identical(OU.proj$backend,"base"))
+        stop("OU.proj must be the low-rank availability from imm.project.movement(), ",
+             "or a torch-free one from OU.project.base()")
 
     weekly.utm=raster::crop(imm.combined$weekly.crop.utm,raster::extent(rast.template))
     if(!raster::compareRaster(weekly.utm,rast.template,stopiffalse=FALSE))
@@ -1085,11 +1087,18 @@ OU.joint.inf.prep=function(imm.combined,OU.pop.fit,OU.proj){
 #' details, arguments and return value.
 #'
 #' @param imm.prep output of [OU.joint.inf.prep()]
-#' @param OU.proj output of [imm.project.movement()]
-#' @param OU.pop.fit not used (kept for compatibility; the winter mixing
-#'   proportions are in `imm.prep`)
-#' @param ... passed to [OU.RSF.joint.mle()] (e.g. `total.steps`, `tol`,
-#'   `soft.labels`, `se.fit`, `device`, `print.every`)
+#' @param OU.proj output of [imm.project.movement()], or of
+#'   [OU.project.base()] for the torch-free backend
+#' @param OU.pop.fit not used by the torch backend (kept for compatibility;
+#'   the winter mixing proportions are in `imm.prep`)
+#' @param use.torch which backend to use. The default picks it from
+#'   `OU.proj`: the low-rank availability from [imm.project.movement()]
+#'   carries torch factors and is fitted with them, while one from
+#'   [OU.project.base()] has none and goes to [OU.joint.mle.base()], which
+#'   needs no torch at all. The two maximize the same objective.
+#' @param ... passed to the chosen backend: [OU.RSF.joint.mle()] (e.g.
+#'   `total.steps`, `tol`, `soft.labels`, `se.fit`, `device`) or
+#'   [OU.joint.mle.base()] (e.g. `ebird.df`, `week.weights`, `maxit`, `qf`)
 #'
 #' @return As [OU.RSF.joint.mle()] (with no selection coefficients)
 #' @examples
@@ -1097,6 +1106,13 @@ OU.joint.inf.prep=function(imm.combined,OU.pop.fit,OU.proj){
 #' OU.fit <- OU.joint.mle(OU.prep, OU.proj)
 #' }
 #' @export
-OU.joint.mle=function(imm.prep,OU.proj,OU.pop.fit=NULL,...){
-    OU.RSF.joint.mle(imm.prep,OU.proj,OU.pop.fit,fit.rsf=FALSE,...)
+OU.joint.mle=function(imm.prep,OU.proj,OU.pop.fit=NULL,use.torch=NULL,...){
+    if(is.null(use.torch)) use.torch=!is.null(OU.proj$U)
+    if(use.torch){
+        if(is.null(OU.proj$U))
+            stop("use.torch = TRUE needs the low-rank availability from ",
+                 "imm.project.movement(); this OU.proj has none",call.=FALSE)
+        return(OU.RSF.joint.mle(imm.prep,OU.proj,OU.pop.fit,fit.rsf=FALSE,...))
+    }
+    OU.joint.mle.base(imm.prep,OU.proj,OU.pop.fit,...)
 }

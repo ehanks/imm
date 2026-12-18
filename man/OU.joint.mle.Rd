@@ -4,18 +4,26 @@
 \alias{OU.joint.mle}
 \title{Fit the OU population weight matrix A by maximum likelihood (torch)}
 \usage{
-OU.joint.mle(imm.prep, OU.proj, OU.pop.fit = NULL, ...)
+OU.joint.mle(imm.prep, OU.proj, OU.pop.fit = NULL, use.torch = NULL, ...)
 }
 \arguments{
 \item{imm.prep}{output of \code{\link[=OU.joint.inf.prep]{OU.joint.inf.prep()}}}
 
-\item{OU.proj}{output of \code{\link[=imm.project.movement]{imm.project.movement()}}}
+\item{OU.proj}{output of \code{\link[=imm.project.movement]{imm.project.movement()}}, or of
+\code{\link[=OU.project.base]{OU.project.base()}} for the torch-free backend}
 
-\item{OU.pop.fit}{not used (kept for compatibility; the winter mixing
-proportions are in \code{imm.prep})}
+\item{OU.pop.fit}{not used by the torch backend (kept for compatibility;
+the winter mixing proportions are in \code{imm.prep})}
 
-\item{...}{passed to \code{\link[=OU.RSF.joint.mle]{OU.RSF.joint.mle()}} (e.g. \code{total.steps}, \code{tol},
-\code{soft.labels}, \code{se.fit}, \code{device}, \code{print.every})}
+\item{use.torch}{which backend to use. The default picks it from
+\code{OU.proj}: the low-rank availability from \code{\link[=imm.project.movement]{imm.project.movement()}}
+carries torch factors and is fitted with them, while one from
+\code{\link[=OU.project.base]{OU.project.base()}} has none and goes to \code{\link[=OU.joint.mle.base]{OU.joint.mle.base()}}, which
+needs no torch at all. The two maximize the same objective.}
+
+\item{...}{passed to the chosen backend: \code{\link[=OU.RSF.joint.mle]{OU.RSF.joint.mle()}} (e.g.
+\code{total.steps}, \code{tol}, \code{soft.labels}, \code{se.fit}, \code{device}) or
+\code{\link[=OU.joint.mle.base]{OU.joint.mle.base()}} (e.g. \code{ebird.df}, \code{week.weights}, \code{maxit}, \code{qf})}
 }
 \value{
 As \code{\link[=OU.RSF.joint.mle]{OU.RSF.joint.mle()}} (with no selection coefficients)

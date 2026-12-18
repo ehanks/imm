@@ -22,7 +22,7 @@ None (new submission).
   have small, fast, self-contained runnable examples using simulated
   data.
 
-* Vignettes: the package ships 6 vignettes as pre-built HTML (via
+* Vignettes: the package ships 7 vignettes as pre-built HTML (via
   `R.rsp::asis`, `VignetteBuilder: R.rsp`) rather than being rebuilt from
   source at install/check time, since they are developed against real
   telemetry and eBird data files that are too large to bundle with the
