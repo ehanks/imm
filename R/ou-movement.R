@@ -81,9 +81,20 @@ ou.profile=function(theta,b1,b2,t,x,y,sigma.min=10){
     cvar=(1-exp(-2*theta*delta))/(2*theta)   ## var_i = sigma^2 * cvar_i
     w=1/cvar
 
-    ## one weighted least squares fit for both coordinates at once (same
-    ##  design matrix and weights): M is 3 x 2, rows m1, m2, m3, columns x, y
-    M=stats::lm.wfit(G,Z,w)$coefficients
+    ## One weighted least squares fit for both coordinates at once (same
+    ##  design matrix and weights): M is 3 x 2, rows m1, m2, m3, columns x, y.
+    ##
+    ##  Solved from the 3x3 normal equations rather than by stats::lm.wfit().
+    ##  The fit is the same least squares solution, but lm.wfit() builds a
+    ##  full QR and an lm-shaped result for a three-column design, and this
+    ##  runs inside the optimizer's objective -- it was a quarter of the
+    ##  entire run time of imm.fit.move(). A singular G (which happens when
+    ##  b1 or b2 wanders outside the observed days, so a column of G is all
+    ##  zero) makes solve() throw where lm.wfit() returned an NA coefficient;
+    ##  both end up as a non-finite nll and are caught identically by
+    ##  ou.nll.profile(), which maps that to 1e10.
+    Gw=G*w
+    M=solve(crossprod(G,Gw),crossprod(Gw,Z))
 
     mean.xy=decay*X.prev+G%*%M
     rss=sum(w*(X.next-mean.xy)^2)

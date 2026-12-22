@@ -1,6 +1,6 @@
 Package: imm
 Title: Integrated Movement Models for Animal Telemetry and Citizen-Science Data
-Version: 1.14
+Version: 1.15
 Authors@R:
     person("Ephraim", "Hanks", , "hanks@psu.edu", role = c("aut", "cre"))
 Description: Tools for fitting integrated movement models (IMM) that
@@ -32,8 +32,10 @@ Imports:
     LPCM,
     MASS,
     mgcv,
+    parallel,
     stats,
-    terra
+    terra,
+    utils
 Suggests:
     torch,
     R.rsp,

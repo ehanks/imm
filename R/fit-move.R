@@ -33,13 +33,23 @@ check.move.model=function(move.model,allowed=c("nimm","OU","OU-RSF","ssf")){
 #' ##  vignette("OU-fullyear") or vignette("nimm-example")
 #' combined <- imm.fit.move(combined, move.model = "OU")
 #' }
+#' @param progress report progress while fitting. Each bird-year is fitted
+#'   independently, so a long run is otherwise silent. The bar is written to
+#'   `stderr()`, which keeps it out of knitr output and out of a redirected
+#'   stdout log. Defaults to on in an interactive session.
+#' @param cores fit bird-years in parallel across this many cores, via
+#'   [parallel::mclapply()]. Forking is POSIX-only, so values above 1 are
+#'   ignored on Windows. The parallel path cannot report progress, so
+#'   `cores > 1` and `progress` do not combine.
 #' @export
-imm.fit.move = function(ani.list,move.model,...){
+imm.fit.move = function(ani.list,move.model,progress=interactive()||!is.null(getOption("imm.progress")),
+                        cores=1,...){
     if(missing(move.model)) move.model=NULL
     check.move.model(move.model)
     if(!is.null(ani.list$ani.list)){
         combined=ani.list
-        combined$ani.list=imm.fit.move(combined$ani.list,move.model=move.model,...)
+        combined$ani.list=imm.fit.move(combined$ani.list,move.model=move.model,
+                                       progress=progress,cores=cores,...)
         return(combined)
     }
     ##
@@ -68,11 +78,33 @@ imm.fit.move = function(ani.list,move.model,...){
             cat("Imputing missing data as needed", "\n", "You should likely do this yourself to verify it","\n")
             ani.list=interp.data(ani.list,max.missing.vals=30,k.impute=50)
         }
-        for(i in 1:length(ani.list)){
-            t=seq_along(ani.list[[i]]$x.imp)
-            ani.list[[i]]$OU.fit=tryCatch(
-                OU.fit.animal(t,ani.list[[i]]$x.imp,ani.list[[i]]$y.imp,...),
-                error=function(e) NULL)
+        ##  Bird-years are independent, so this loop is the obvious place to
+        ##  spend cores. mclapply() forks, which is POSIX-only; on Windows
+        ##  cores > 1 is ignored rather than failing, and the sequential path
+        ##  is the one that can report progress as it goes.
+        N=length(ani.list)
+        fit.one=function(i) tryCatch(
+            OU.fit.animal(seq_along(ani.list[[i]]$x.imp),
+                          ani.list[[i]]$x.imp,ani.list[[i]]$y.imp,...),
+            error=function(e) NULL)
+        if(cores>1&&.Platform$OS.type!="windows"&&requireNamespace("parallel",quietly=TRUE)){
+            if(progress) cat("  fitting",N,"bird-years on",cores,"cores ...\n")
+            fits=parallel::mclapply(seq_len(N),fit.one,mc.cores=cores)
+            ##  A forked worker that dies returns a try-error rather than
+            ##  throwing, and that must not be stored as if it were a fit.
+            fits[vapply(fits,inherits,logical(1),"try-error")]=list(NULL)
+            for(i in seq_len(N)) ani.list[[i]]$OU.fit=fits[[i]]
+        }else{
+            t0=Sys.time()
+            for(i in seq_len(N)){
+                ani.list[[i]]$OU.fit=fit.one(i)
+                if(progress) ou.progress(i,N,t0)
+            }
+            if(progress) cat("\n",file=stderr())
+        }
+        if(progress){
+            n.bad=sum(vapply(ani.list,function(a) is.null(a$OU.fit),logical(1)))
+            if(n.bad) cat("  ",n.bad," of ",N," bird-year(s) failed to fit\n",sep="")
         }
     }
     ##
@@ -224,4 +256,21 @@ nimm.cluster.movement=function(X,Y,max.clust=7,plot=FALSE){
     ## matplot(sapply(1:n.clust,function(k) diag(cl.fit$par$var$sigma[,,k])))
 
     list(clust.assign=clust.assign,n.clust=n.clust,mns=mns,s2vals=s2vals)
+}
+
+
+##  A one-line progress report that overwrites itself, with an estimate of
+##  the time left from the rate so far.  Written to stderr so that it does
+##  not land in knitr output or in a redirected stdout log: a progress bar
+##  belongs on the terminal, not in a vignette's printed results.
+ou.progress=function(i,n,t0){
+    el=as.numeric(difftime(Sys.time(),t0,units="secs"))
+    eta=if(i>0) el/i*(n-i) else NA_real_
+    fmt=function(s) if(!is.finite(s)) "--" else
+        if(s<90) sprintf("%.0fs",s) else sprintf("%.1fm",s/60)
+    w=30; done=round(w*i/n)
+    msg=sprintf("\r  [%s%s] %d/%d  %s elapsed, ~%s left   ",
+                strrep("=",done),strrep(" ",w-done),i,n,fmt(el),fmt(eta))
+    cat(msg,file=stderr())
+    utils::flush.console()
 }
