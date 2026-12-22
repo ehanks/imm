@@ -19,19 +19,6 @@ time is likely to have wintered, where birds wintering in a given place go
 over the rest of the year, and how wintering and breeding regions are
 connected.
 
-It is the companion to the `curlew-OU-RSF` vignette, which runs the same data
-through the same five calls and then adds a resource selection function. Every
-step up to the joint fit is identical. **The fitting itself is much simpler
-here**: with no landcover there are no selection coefficients, no spline
-basis, no roughness penalties and nothing to cross-validate. The joint fit
-estimates only the subpopulation weights $A$ and the eBird error variance
-$\kappa^2$.
-
-Because the fitting is simpler, it is also **torch-free**. The OU-RSF model
-needs automatic differentiation and runs on `torch`, which pulls in a 2 GB
-LibTorch download; nothing in this vignette does. The reason is given in
-Section 5, and it is a property of the model rather than a shortcut.
-
 **The data here are a subset of those used in the manuscript**, and the
 settings (i.e. dimensions of objects) are smaller as well. It is a
 demonstration of the code; the numbers it produces are not the reported
@@ -124,7 +111,7 @@ for (m in 1:12) {
 keeps grid cells out at sea from being treated as available habitat.
 
 ```{r bundle-boundary, fig.width = 7, fig.height = 7}
-par(mar = c(1, 1, 2.6, 1))
+par(mfrow=c(1,1))
 plot(st_geometry(boundary), col = adjustcolor("steelblue", 0.22),
      border = "steelblue3", lwd = 0.7,
      main = "boundary: the land the grid is clipped to")
@@ -443,18 +430,33 @@ carried through every iteration --- which is what the `torch` backend is for.
 We have found that migratory connectivity is not estimated well unless the
 eBird likelihood is downweighted to account for the spatial and temporal
 correlation in the data. `EBIRD.DF` is the composite-likelihood weight $c$ on
-the eBird term. There is no device to choose: this fit runs in base R.
+the eBird term, and `OU.select.ebird.df()` chooses it from the data rather
+than leaving it to be set by hand.
 
-> **Choice:** the composite-likelihood weight $c$ on the eBird term, `EBIRD.DF`.
->
-> **Suggestion:** Choose as described in the full manuscript using the residuals of the no-selection fit.
+The reason $c$ matters here is not only that the eBird values are dependent.
+eBird carries **no** information about which wintering birds become which
+breeding birds, so the mixture weights $A$ --- in which migratory connectivity
+is encoded --- are identified by the telemetry term alone. Profiling the
+unscaled telemetry loglikelihood against $c$ makes that visible: it is flat
+for small $c$, where the telemetry term sits at its own optimum, and falls
+away above a knee where eBird begins to overrule it. The weight is taken a
+decade below that knee.
+
+With no resource selection function there are no selection coefficients to
+take a score of, so the Chandler--Bate criterion described in the manuscript
+(and used in the OU-RSF vignette) is not available here and the choice rests
+on this criterion alone --- hence `cl.weight = FALSE`.
 
 > **Choice:** the optimizer budget, `maxit`.
 >
 > **Suggestion:** Pick maxit large enough that re-doing the analysis with a larger number of steps gives very similar results.
 
 ```{r step4-fit}
-EBIRD.DF <- 1e-3                         # composite-likelihood weight on eBird
+sel <- OU.select.ebird.df(prep, OU.proj, pf, fit.rsf = FALSE, cl.weight = FALSE,
+                          c.grid = 10^seq(-4, -1, by = 0.5),
+                          total.steps = 4000, tol = 1e-7)
+EBIRD.DF <- sel$ebird.df                 # composite-likelihood weight on eBird
+c(knee = sel$c.knee, guard = sel$c.guard, chosen = sel$ebird.df)
 
 fit <- OU.joint.mle(prep, OU.proj, pf, ebird.df = EBIRD.DF, maxit = 500)
 c(rss = round(fit$rss, 4), ll.ebird = round(fit$ll.ebird, 1),
@@ -708,19 +710,6 @@ for (i in seq_along(FORECAST.DAYS)) {
               zlim = c(0, quantile(s[idx.inb], 0.999)), trans = "sqrt")
     plot(box.outline, add = TRUE, border = "blue", lwd = 2.2)
 }
-```
-
-How much of the projected population is back inside the wintering polygon,
-week by week --- the annual cycle as a single number:
-
-```{r forecast-cycle, fig.width = 8, fig.height = 4.2}
-inside <- rowSums(fc.box$used[, box.cells, drop = FALSE])
-par(mar = c(4.2, 4.6, 2.8, 1))
-plot(FORECAST.DAYS, inside, type = "b", pch = 16, lwd = 2, col = "firebrick",
-     ylim = c(0, 1), xlab = "Day of year",
-     ylab = "share inside the wintering polygon",
-     main = "Birds wintering in the Imperial Valley, through the year")
-abline(h = 0, col = grey(0.7), lty = 3)
 ```
 
 ## 9. Migratory connectivity

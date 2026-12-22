@@ -3,6 +3,7 @@
 export(OU.RSF.backcast)
 export(OU.RSF.cl.weight)
 export(OU.RSF.connectivity)
+export(OU.select.ebird.df)
 export(OU.RSF.cv)
 export(OU.RSF.forecast)
 export(OU.RSF.joint.inf.prep)

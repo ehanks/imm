@@ -1290,3 +1290,169 @@ OU.RSF.cl.weight=function(imm.prep,OU.proj,fit,blocks=c(1,2,4,8,12,16,26),
     }))
     list(c.hat=out,p=p,H=Hs,U=Us,subspace=subspace,tau2=tau2)
 }
+
+
+## ===========================================================================
+## Choosing the composite-likelihood weight
+## ===========================================================================
+
+#' Choose the composite-likelihood weight for the eBird term
+#'
+#' The weight \eqn{c} in \eqn{\ell^c = c\,\ell^{\mathrm{eBird}} +
+#' \ell^{\mathrm{tel}} - \mathcal{P}} has to do two different jobs, and a rule
+#' that addresses only one of them can land badly on a new data set. This
+#' function applies a criterion for each and takes the smaller.
+#'
+#' \strong{The information criterion.} The eBird term treats
+#' \eqn{n_t \times C} dependent values as independent, so it overstates its own
+#' information. The Chandler-Bate magnitude adjustment
+#' \eqn{\hat c_{\mathrm{CB}} = p / \mathrm{tr}(\hat J \hat H^{-1})}
+#' rescales it so the composite likelihood ratio has the right mean
+#' ([OU.RSF.cl.weight()] computes it). Under independence and correct
+#' specification \eqn{J = H} and \eqn{\hat c_{\mathrm{CB}} = 1}; dependence
+#' costing a factor \eqn{\tau} in effective sample size gives
+#' \eqn{\hat c_{\mathrm{CB}} = 1/\tau}, so it reduces to the
+#' effective-sample-size correction without anyone having to guess a spatial
+#' correlation range. It needs selection coefficients to take a score of, so
+#' it is available only when `fit.rsf = TRUE`.
+#'
+#' \strong{The identification criterion.} The first criterion is about how
+#' much information eBird has. It says nothing about the second job, which is
+#' that eBird has \emph{no} information of a particular kind: it cannot say
+#' which wintering birds become which breeding birds, so the mixture weights
+#' `A` -- and hence migratory connectivity -- are identified by the telemetry
+#' term alone. Profiling the UNSCALED telemetry log-likelihood against
+#' \eqn{c} shows this directly. It is flat for small \eqn{c}, where the
+#' telemetry term sits at its own optimum, and falls away above a knee, where
+#' eBird starts to overrule it. `c.knee` is the largest grid value still
+#' within `knee.tol` of that floor, and the guard is `c.knee / safety`.
+#'
+#' The returned weight is `min(c.cl, c.guard)`. On the long-billed curlew data
+#' the two criteria disagree -- the information criterion alone would sit
+#' above the knee -- which is the case the guard exists for.
+#'
+#' @param imm.prep,OU.proj,OU.pop.fit as for [OU.RSF.joint.mle()].
+#' @param c.grid weights to profile over, descending in influence. The default
+#'   spans five decades at half-decade steps.
+#' @param fit.rsf fit with selection (`TRUE`, the default) or without. With
+#'   `FALSE` there are no selection coefficients, so only the identification
+#'   criterion is available.
+#' @param lambda.s.eff,lambda.r.eff penalties per unit \eqn{c}. The selection
+#'   coefficients respond to \eqn{\lambda/c}, not to \eqn{\lambda}, so holding
+#'   the ratio fixed is what keeps the smoothing comparable across the
+#'   profile; the fit at grid point `cv` uses `lambda.s = lambda.s.eff * cv`.
+#' @param knee.tol how far below its floor the telemetry log-likelihood may
+#'   fall before a grid point counts as past the knee, in log-likelihood
+#'   units. The default of 2 is the usual likelihood-ratio scale.
+#' @param safety how far below the knee to sit, as a divisor. The default of
+#'   10 is one decade.
+#' @param cl.weight compute the Chandler-Bate criterion. It is much the
+#'   slowest part, so set `FALSE` for a quick profile.
+#' @details With `fit.rsf = FALSE` and an `OU.proj` carrying no low-rank
+#'   availability, the profile dispatches to [OU.joint.mle()]'s base-R
+#'   backend and needs no \pkg{torch} install, exactly as that function
+#'   does.
+#' @param blocks,subspace passed to [OU.RSF.cl.weight()].
+#' @param total.steps,tol,device,soft.labels as for [OU.RSF.joint.mle()].
+#' @param verbose print each grid point as it is fitted.
+#'
+#' @return A list with `ebird.df` (the weight to use), `c.cl`, `c.knee`,
+#'   `c.guard`, `ll.floor`, `profile` (a data frame of `c`, `ll.telem`, `rss`
+#'   and `converged`), `cl` (the [OU.RSF.cl.weight()] output, or `NULL`) and
+#'   `fit.knee` (the fit at the knee, reusable as an `init.fit`).
+#' @export
+OU.select.ebird.df=function(imm.prep,OU.proj,OU.pop.fit=NULL,
+                            c.grid=10^seq(-5,0,by=0.5),fit.rsf=TRUE,
+                            lambda.s.eff=0,lambda.r.eff=0,
+                            knee.tol=2,safety=10,cl.weight=fit.rsf,
+                            blocks=c(1,2,4,8,12,16,26),subspace=c("mean","all"),
+                            total.steps=3000,tol=1e-7,device=NULL,
+                            soft.labels=TRUE,verbose=TRUE){
+    subspace=match.arg(subspace)
+    c.grid=sort(unique(c.grid))
+    if(any(c.grid<=0)||any(c.grid>1)) stop("c.grid must lie in (0, 1]",call.=FALSE)
+    if(cl.weight&&!fit.rsf)
+        stop("the Chandler-Bate criterion needs selection coefficients to take ",
+             "a score of; use fit.rsf = TRUE, or cl.weight = FALSE to rely on ",
+             "the identification criterion alone",call.=FALSE)
+    ##  Dispatch exactly as OU.joint.mle() does: without the low-rank
+    ##  availability there is no torch path, and a no-selection profile can
+    ##  run entirely in base R.  That keeps this usable from the OU vignette,
+    ##  which advertises that it needs no torch install.
+    use.torch=fit.rsf||!is.null(OU.proj$U)
+    dev=NULL; td=NULL; qf=NULL
+    if(!use.torch){
+        ##  The base backend rebuilds the availability quadratic form on every
+        ##  call unless it is handed one, and that form is much the most
+        ##  expensive part of a no-selection fit.  It does not depend on c, so
+        ##  it is built once here and reused across the profile -- the base-R
+        ##  counterpart of sharing one torch.data below.
+        qf=ou.quadform(OU.proj,imm.prep,verbose=FALSE)
+    }
+    if(use.torch){
+        if(!requireNamespace("torch",quietly=TRUE))
+            stop("profiling a model with selection needs the 'torch' package",call.=FALSE)
+        dev=if(is.null(device)){
+            if(torch::cuda_is_available()) torch::torch_device("cuda") else
+                torch::torch_device("cpu")
+        }else device
+        ##  One torch.data for the whole profile: the availability factors,
+        ##  the spline basis and the cell indexing do not depend on c, and
+        ##  rebuilding them per grid point would dominate the cost.
+        td=ou.rsf.torch.data(imm.prep,OU.proj,dev,soft.labels=soft.labels)
+    }
+
+    prof=data.frame(c=c.grid,ll.telem=NA_real_,rss=NA_real_,converged=NA)
+    fits=vector("list",length(c.grid))
+    for(i in seq_along(c.grid)){
+        cv=c.grid[i]
+        f=if(use.torch)
+            OU.RSF.joint.mle(imm.prep,OU.proj,OU.pop.fit,fit.rsf=fit.rsf,
+                             lambda.s=lambda.s.eff*cv,lambda.r=lambda.r.eff*cv,
+                             ebird.df=cv,total.steps=total.steps,tol=tol,
+                             torch.data=td)
+          else
+            OU.joint.mle.base(imm.prep,OU.proj,OU.pop.fit,ebird.df=cv,qf=qf)
+        fits[[i]]=f
+        prof$ll.telem[i]=f$ll.telem; prof$rss[i]=f$rss
+        prof$converged[i]=isTRUE(f$converged)&&!isTRUE(f$diverged)
+        if(verbose) cat(sprintf("  c = %-9.3g ll.telem %10.1f  rss %9.5g%s\n",
+                                cv,f$ll.telem,f$rss,
+                                if(prof$converged[i]) "" else "  (not converged)"))
+    }
+    ##  The floor is the telemetry term's own optimum, approached as c -> 0.
+    ##  Taking the maximum over the grid rather than the smallest grid point
+    ##  keeps this right if the profile is not perfectly monotone, which it
+    ##  need not be when a fit stops on its step cap.
+    ll.floor=max(prof$ll.telem,na.rm=TRUE)
+    ok=which(prof$ll.telem>=ll.floor-knee.tol)
+    c.knee=max(prof$c[ok])
+    i.knee=which(prof$c==c.knee)[1]
+    c.guard=c.knee/safety
+    if(c.knee==max(c.grid))
+        warning("the telemetry log-likelihood is flat across the whole grid, so ",
+                "the knee is at its top end and the guard is not identified; ",
+                "extend c.grid upwards",call.=FALSE)
+
+    c.cl=NA_real_; cl=NULL
+    if(cl.weight){
+        ##  Evaluated at the fit AT the knee: the most eBird weight the
+        ##  telemetry term still tolerates, and so the least extrapolated
+        ##  point at which to ask how much information eBird really has.
+        ##  One pass, not iterated to a fixed point -- see OU.RSF.cl.weight().
+        cl=OU.RSF.cl.weight(imm.prep,OU.proj,fits[[i.knee]],blocks=blocks,
+                            subspace=subspace,device=dev,soft.labels=soft.labels)
+        c.cl=stats::median(cl$c.hat$c.hat)
+    }
+    ebird.df=min(c(c.cl,c.guard),na.rm=TRUE)
+    if(verbose){
+        cat(sprintf("\n  telemetry floor %.1f; knee at c = %.3g; guard = knee/%g = %.3g\n",
+                    ll.floor,c.knee,safety,c.guard))
+        if(cl.weight) cat(sprintf("  Chandler-Bate (median over bandwidths) = %.3g\n",c.cl))
+        cat(sprintf("  chosen c = %.3g (%s)\n",ebird.df,
+                    if(is.na(c.cl)||c.guard<=c.cl) "identification guard" else "Chandler-Bate"))
+    }
+    list(ebird.df=ebird.df,c.cl=c.cl,c.knee=c.knee,c.guard=c.guard,
+         ll.floor=ll.floor,profile=prof,cl=cl,fit.knee=fits[[i.knee]],
+         knee.tol=knee.tol,safety=safety)
+}

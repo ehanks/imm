@@ -449,8 +449,14 @@ pure OU model and the baseline the RSF is judged against.  This fit will allow u
 > **Suggestion:** Pick total.steps large enough that re-doing the analysis with a larger number of steps gives very similar results.  'tol' could be increased to make the optimization routine stop sooner, or decreased to slightly increase precision of the estimates at the cost of computation.  
 
 ```{r step4-null}
-EBIRD.DF <- 1e-3                         # composite-likelihood weight on eBird
-DEV      <- torch::torch_device("cpu")
+DEV <- torch::torch_device("cpu")
+
+## c is chosen from the data, not set by hand; see the next section.
+sel <- OU.select.ebird.df(prep, OU.proj, pf, fit.rsf = TRUE,
+                          lambda.s.eff = 15, lambda.r.eff = 1,
+                          c.grid = 10^seq(-4, -1, by = 0.5),
+                          total.steps = 4000, tol = 1e-7, device = DEV)
+EBIRD.DF <- sel$ebird.df
 
 fit0 <- OU.RSF.joint.mle(prep, OU.proj, pf, fit.rsf = FALSE,
                          total.steps = 4000, tol = 1e-7,
@@ -462,18 +468,46 @@ fit0 <- OU.RSF.joint.mle(prep, OU.proj, pf, fit.rsf = FALSE,
 At $c = 1$ the $52 \times 3{,}600$ eBird values are counted as independent
 observations and outweigh the telemetry by three orders of magnitude --- and
 since eBird carries no information about which wintering birds become which
-breeding birds, the fitted model can be driven solely by the eBird data and thus ignore the connectivity information that is only present in the telemetry data.  We let $c$ (also called EBIRD.DF in the code) be a constant that will scale the effective sample size of the likelihood of the spatio-temporal eBird data.  We chose $c=10^{-3}$ for this data using methods described in the main manuscript.
+breeding birds, the fitted model can be driven solely by the eBird data and
+thus ignore the connectivity information that is only present in the telemetry
+data.  $c$ (`EBIRD.DF` in the code) scales the effective sample size of the
+eBird term.
 
-Given that $c$, we then use cross-validation to choose tuning parameters that control how much 
-It interacts with the penalty, which is **not** scaled by $c$. What the
+`OU.select.ebird.df()` chooses it from the data by two criteria and takes the
+smaller, because they address different failures:
+
+* **How much information eBird has.** The Chandler--Bate magnitude adjustment
+  $\hat c_{\mathrm{CB}} = p / \mathrm{tr}(\hat J \hat H^{-1})$, where $H$ is
+  the information the independence loglikelihood *claims* and $J$ the variance
+  of its score --- the information it *has*. Under independence $J = H$ and
+  $\hat c_{\mathrm{CB}} = 1$; dependence costing a factor $\tau$ in effective
+  sample size gives $1/\tau$. So it is an effective-sample-size correction
+  that is estimated rather than guessed at from a correlation range.
+* **Whether eBird is overruling the telemetry.** This is a different problem
+  and the first criterion cannot see it: eBird has *no* information about
+  which wintering birds become which breeding birds, so $A$ is identified by
+  the telemetry term alone. Profiling the unscaled telemetry loglikelihood
+  against $c$ shows a flat stretch, where that term sits at its own optimum,
+  and a knee above which eBird starts to win. The guard is the knee divided by
+  a decade.
+
+```{r step4-c}
+sel$profile
+c(chandler.bate = sel$c.cl, knee = sel$c.knee,
+  guard = sel$c.guard, chosen = sel$ebird.df)
+```
+
+On these data the guard binds by more than two orders of magnitude, so
+$\hat c$ comes from the identification criterion. That the two disagree so
+widely is exactly why the minimum is taken: Chandler--Bate alone would have
+put $c$ above the knee.
+
+$c$ interacts with the penalty, which is **not** scaled by $c$. What the
 selection coefficients respond to is the ratio $\lambda/c$, so a penalty
-cross-validated at one $c$ is not the right penalty at another. For the same
-reason `ebird.df` must be passed to `OU.RSF.cv`; without it every grid point
-is fitted at 1.
-
-> **Choice:** the composite-likelihood weight $c$ on the eBird term, `EBIRD.DF`.
->
-> **Suggestion:** Choose as described in the full manuscript using the residuals of the no-selection fit.
+cross-validated at one $c$ is not the right penalty at another --- which is
+why the grids below are written in effective units and multiplied by
+`EBIRD.DF`. For the same reason `ebird.df` must be passed to `OU.RSF.cv`;
+without it every grid point is fitted at 1.
 
 > **Choice:** the penalty grid `lambda.s.grid` / `lambda.r.grid`, and the number of cross-validation folds `n.folds`.
 >
