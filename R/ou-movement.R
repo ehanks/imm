@@ -15,9 +15,13 @@ ou.gamma12=function(t,delta,theta,b1,b2){
     state.t  =(t  >=b1)+(t  >=b2)
     state.tpd=(tpd>=b1)+(tpd>=b2)
     g1=g2=numeric(length(t))
+    ##  delta is either one value per step or, for the uniformly spaced data
+    ##  ou.profile() works on, a single value for all of them. In the latter
+    ##  case it must not be subset by the logical index.
+    one.d=length(delta)==1L
 
     i=state.t==0 & state.tpd==0   ## entirely before spring migration
-    g1[i]=1-exp(-theta*delta[i])
+    g1[i]=1-exp(-theta*(if(one.d) delta else delta[i]))
 
     i=state.t==0 & state.tpd==1   ## spans spring migration only
     g1[i]=(1-exp(-theta*(b1-t[i])))*exp(-theta*(tpd[i]-b1))
@@ -28,7 +32,7 @@ ou.gamma12=function(t,delta,theta,b1,b2){
     g2[i]=(1-exp(-theta*(b2-b1)))*exp(-theta*(tpd[i]-b2))
 
     i=state.t==1 & state.tpd==1   ## entirely summer
-    g2[i]=1-exp(-theta*delta[i])
+    g2[i]=1-exp(-theta*(if(one.d) delta else delta[i]))
 
     i=state.t==1 & state.tpd==2   ## spans fall migration only
     g2[i]=(1-exp(-theta*(b2-t[i])))*exp(-theta*(tpd[i]-b2))
@@ -63,49 +67,82 @@ ou.gamma12=function(t,delta,theta,b1,b2){
 #' t <- 1:60
 #' x <- c(rnorm(20, 0, 5), rnorm(20, 100, 5), rnorm(20, 0, 5))
 #' y <- c(rnorm(20, 0, 5), rnorm(20, 50, 5), rnorm(20, 0, 5))
+#' @param prep internal: the parameter-free part of the track, from
+#'   `ou.prep.track()`. Built from `t`, `x` and `y` when `NULL`.
+#'   Passing it once avoids rebuilding it on every call.
+#'
+#' @section Uniform spacing:
+#' `t` must be uniformly spaced; an irregular `t` is an error. One step
+#' length makes the transition decay and the conditional variance scalars,
+#' collapses the weighted least squares fit to an unweighted one and gives
+#' the Gaussian loglikelihood a closed form. Use [interp.data()] to put an
+#' irregular track on a regular grid first.
+#'
 #' pr <- ou.profile(theta = 0.3, b1 = 20, b2 = 40, t = t, x = x, y = y)
 #' pr$m1; pr$m2; pr$m3; pr$sigma
 #' @export
-ou.profile=function(theta,b1,b2,t,x,y,sigma.min=10){
+##  The parameter-free part of a track: the step length, the lagged location
+##  matrices and the step times. None of it depends on (theta, b1, b2), so it
+##  is built once per bird-year instead of on every objective evaluation --
+##  which is where the two cbind() calls and the diff() used to be.
+##
+##  This is also where the uniform-spacing requirement is enforced. The OU
+##  model as fitted here assumes a single step length: with one delta the
+##  transition decay, the conditional variance and hence the least squares
+##  weights are all scalars, the weighted fit collapses to an unweighted one,
+##  and the Gaussian loglikelihood has a closed form. Irregular times would
+##  silently get the wrong answer, so they are refused.
+ou.prep.track=function(t,x,y){
     n=length(t)
+    if(n<4) stop("need at least four locations to fit the OU model, got ",n,
+                 call.=FALSE)
+    if(length(x)!=n||length(y)!=n)
+        stop("t, x and y must be the same length",call.=FALSE)
     delta=diff(t)
-    tt=t[-n]
-    g=ou.gamma12(tt,delta,theta,b1,b2)
-    g3=(1-exp(-theta*delta))-g[,"g1"]-g[,"g2"]
-    G=cbind(g[,"g1"],g[,"g2"],g3)
+    d=delta[1]
+    if(!is.finite(d)||d<=0) stop("t must be finite and strictly increasing",call.=FALSE)
+    if(any(abs(delta-d)>1e-8*d))
+        stop("the OU model requires uniformly spaced times: diff(t) ranges ",
+             "from ",signif(min(delta),6)," to ",signif(max(delta),6),
+             ". Interpolate the track onto a regular grid first (see ",
+             "interp.data()).",call.=FALSE)
+    list(n=n,tt=t[-n],d=d,
+         X.prev=cbind(x[-n],y[-n]),    ## locations at the start of each step
+         X.next=cbind(x[-1],y[-1]))    ## locations at the end of each step
+}
 
-    decay=exp(-theta*delta)
-    X.prev=cbind(x[-n],y[-n])                ## locations at the start of each step
-    X.next=cbind(x[-1],y[-1])                ## locations at the end of each step
-    Z=X.next-decay*X.prev                    ## (n-1) x 2: Z = G %*% M + error
-    cvar=(1-exp(-2*theta*delta))/(2*theta)   ## var_i = sigma^2 * cvar_i
-    w=1/cvar
+ou.profile=function(theta,b1,b2,t,x,y,sigma.min=10,prep=NULL){
+    if(is.null(prep)) prep=ou.prep.track(t,x,y)
+    n=prep$n; d=prep$d; X.prev=prep$X.prev; X.next=prep$X.next
 
-    ## One weighted least squares fit for both coordinates at once (same
-    ##  design matrix and weights): M is 3 x 2, rows m1, m2, m3, columns x, y.
-    ##
-    ##  Solved from the 3x3 normal equations rather than by stats::lm.wfit().
-    ##  The fit is the same least squares solution, but lm.wfit() builds a
-    ##  full QR and an lm-shaped result for a three-column design, and this
-    ##  runs inside the optimizer's objective -- it was a quarter of the
-    ##  entire run time of imm.fit.move(). A singular G (which happens when
-    ##  b1 or b2 wanders outside the observed days, so a column of G is all
-    ##  zero) makes solve() throw where lm.wfit() returned an NA coefficient;
-    ##  both end up as a non-finite nll and are caught identically by
-    ##  ou.nll.profile(), which maps that to 1e10.
-    Gw=G*w
-    M=solve(crossprod(G,Gw),crossprod(Gw,Z))
+    ##  One step length, so these are scalars rather than length n-1 vectors.
+    decay=exp(-theta*d)
+    cvar=(1-exp(-2*theta*d))/(2*theta)     ## var_i = sigma^2 * cvar
+
+    g=ou.gamma12(prep$tt,d,theta,b1,b2)
+    G=cbind(g[,"g1"],g[,"g2"],(1-decay)-g[,"g1"]-g[,"g2"])
+    Z=X.next-decay*X.prev                  ## (n-1) x 2: Z = G %*% M + error
+
+    ##  The least squares weights are 1/cvar for every step, so they cancel
+    ##  out of the normal equations and the weighted fit is the unweighted
+    ##  one. M is 3 x 2, rows m1, m2, m3, columns x, y. A singular G -- which
+    ##  happens when b1 or b2 wanders outside the observed days, leaving a
+    ##  column of G all zero -- makes solve() throw, and ou.nll.profile()
+    ##  turns that into 1e10.
+    M=solve(crossprod(G),crossprod(G,Z))
 
     mean.xy=decay*X.prev+G%*%M
-    rss=sum(w*(X.next-mean.xy)^2)
-    sigma=max(sqrt(rss/(2*(n-1))),sigma.min)
+    ss=sum((X.next-mean.xy)^2)             ## unweighted residual sum of squares
+    sigma=max(sqrt((ss/cvar)/(2*(n-1))),sigma.min)
     var.t=sigma^2*cvar
 
-    ## the sd vector (length n-1) recycles down both columns of X.next
-    nll=-sum(stats::dnorm(X.next,mean.xy,sqrt(var.t),log=TRUE))
+    ##  Closed form of -sum(dnorm(X.next, mean.xy, sqrt(var.t), log = TRUE)):
+    ##  2(n-1) terms sharing one variance.
+    nll=(n-1)*log(2*pi*var.t)+ss/(2*var.t)
 
     list(m1=unname(M[1,]),m2=unname(M[2,]),m3=unname(M[3,]),sigma=sigma,nll=nll)
 }
+
 
 
 
@@ -113,11 +150,11 @@ ou.profile=function(theta,b1,b2,t,x,y,sigma.min=10){
 ##  (unconstrained) parameters (log-odds theta, logit b1, logit b2); a
 ##  large-but-finite penalty is substituted for any non-finite value, to
 ##  avoid propagating NA/Inf into optim()'s line search.
-ou.nll.profile=function(par,t,x,y,spring.mig.window=c(15,166),fall.mig.window=c(196,350),theta.max=3,sigma.min=10){
+ou.nll.profile=function(par,t,x,y,spring.mig.window=c(15,166),fall.mig.window=c(196,350),theta.max=3,sigma.min=10,prep=NULL){
     theta=theta.max*stats::plogis(par[1])
     b1=spring.mig.window[1]+diff(spring.mig.window)*stats::plogis(par[2])
     b2=fall.mig.window[1]+diff(fall.mig.window)*stats::plogis(par[3])
-    nll=tryCatch(ou.profile(theta,b1,b2,t,x,y,sigma.min=sigma.min)$nll,error=function(e) NA)
+    nll=tryCatch(ou.profile(theta,b1,b2,t,x,y,sigma.min=sigma.min,prep=prep)$nll,error=function(e) NA)
     if(!is.finite(nll)) nll=1e10
     nll
 }
@@ -157,6 +194,10 @@ ou.nll.profile=function(par,t,x,y,spring.mig.window=c(15,166),fall.mig.window=c(
 #' @export
 OU.fit.animal=function(t,x,y,spring.mig.window=c(15,166),fall.mig.window=c(196,350),theta.max=3,sigma.min=10){
     n=length(t)
+    ##  Built once here and reused by all 9 restarts x 2 optimizers; it also
+    ##  checks that the track is uniformly spaced, so that fails immediately
+    ##  rather than on the first objective evaluation.
+    prep=ou.prep.track(t,x,y)
     b1.starts=spring.mig.window[1]+diff(spring.mig.window)*c(0.25,0.5,0.75)
     b2.starts=fall.mig.window[1]+diff(fall.mig.window)*c(0.25,0.5,0.75)
     starts=expand.grid(b10=b1.starts,b20=b2.starts)
@@ -167,10 +208,10 @@ OU.fit.animal=function(t,x,y,spring.mig.window=c(15,166),fall.mig.window=c(196,3
                stats::qlogis((starts$b10[s]-spring.mig.window[1])/diff(spring.mig.window)),
                stats::qlogis((starts$b20[s]-fall.mig.window[1])/diff(fall.mig.window)))
         opt=stats::optim(par0,ou.nll.profile,t=t,x=x,y=y,spring.mig.window=spring.mig.window,fall.mig.window=fall.mig.window,
-                          theta.max=theta.max,sigma.min=sigma.min,
+                          theta.max=theta.max,sigma.min=sigma.min,prep=prep,
                           method="Nelder-Mead",control=list(maxit=2000,reltol=1e-12))
         opt=stats::optim(opt$par,ou.nll.profile,t=t,x=x,y=y,spring.mig.window=spring.mig.window,fall.mig.window=fall.mig.window,
-                          theta.max=theta.max,sigma.min=sigma.min,
+                          theta.max=theta.max,sigma.min=sigma.min,prep=prep,
                           method="BFGS",control=list(maxit=500))
         if(is.null(best)||opt$value<best$value) best=opt
     }
@@ -179,7 +220,7 @@ OU.fit.animal=function(t,x,y,spring.mig.window=c(15,166),fall.mig.window=c(196,3
     theta=theta.max*stats::plogis(par[1])
     b1=spring.mig.window[1]+diff(spring.mig.window)*stats::plogis(par[2])
     b2=fall.mig.window[1]+diff(fall.mig.window)*stats::plogis(par[3])
-    prof=ou.profile(theta,b1,b2,t,x,y,sigma.min=sigma.min)
+    prof=ou.profile(theta,b1,b2,t,x,y,sigma.min=sigma.min,prep=prep)
 
     list(theta=theta,sigma=prof$sigma,m1=prof$m1,m2=prof$m2,m3=prof$m3,
          b1=b1,b2=b2,convergence=best$convergence,nll=best$value,n=n)
